@@ -295,6 +295,7 @@ pub(crate) fn with_recording<R>(
     let host = list.host.as_ref()?;
     host.note_gpu_work();
     host.bump_indirect_epoch();
+    host.bump_barrier_epoch();
     Some(f(host, &mut list.state))
 }
 
@@ -1160,6 +1161,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             if !host.is_empty() {
                 list.note_gpu_work();
                 list.bump_indirect_epoch();
+                list.bump_barrier_epoch();
                 #[cfg(feature = "diagnostics")]
                 crate::barriers::other_barrier(list);
                 use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1277,6 +1279,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     crate::barriers::wait_for_copy(list, crate::barriers::Wait::CopyBefore, &from.buffer, Some(&to.buffer));
     list.note_gpu_work();
     list.bump_indirect_epoch();
+    list.bump_barrier_epoch();
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1393,6 +1396,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
         list.note_op(|| format!("copy resource {src:?} to {dst:?}"));
         list.note_gpu_work();
         list.bump_indirect_epoch();
+        list.bump_barrier_epoch();
         // SAFETY: an open list and live textures.
         unsafe { list.list.CopyResource(to, from) };
     } else if let (Some((to, a)), Some((from, b))) = (
@@ -1551,6 +1555,7 @@ extern "system" fn copy_texture_region(
     const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
     list.note_gpu_work();
     list.bump_indirect_epoch();
+    list.bump_barrier_epoch();
     // SAFETY: an open list; both locations in the host's layout, naming
     // live resources; the box is the title's (same layout).
     unsafe {
@@ -1707,6 +1712,7 @@ fn read_back(
     });
     list.note_gpu_work();
     list.bump_indirect_epoch();
+    list.bump_barrier_epoch();
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
@@ -1765,6 +1771,7 @@ pub(crate) fn copy_into_block(
     }
     list.note_gpu_work();
     list.bump_indirect_epoch();
+    list.bump_barrier_epoch();
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1836,6 +1843,7 @@ extern "system" fn resolve(
         list.note_op(|| format!("resolve {src:?} to {dst:?} format {format}"));
         list.note_gpu_work();
         list.bump_indirect_epoch();
+        list.bump_barrier_epoch();
         // SAFETY: an open list and live textures; the region is inside both.
         unsafe {
             let (a, b) = (to.GetDesc(), from.GetDesc());
@@ -1916,6 +1924,7 @@ extern "system" fn clear_rtv(
     let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
     list.note_gpu_work();
     list.bump_indirect_epoch();
+    list.bump_barrier_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         uses(list, record.resource, RENDER_TARGET);
@@ -1971,6 +1980,7 @@ extern "system" fn clear_dsv(
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     list.note_gpu_work();
     list.bump_indirect_epoch();
+    list.bump_barrier_epoch();
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
