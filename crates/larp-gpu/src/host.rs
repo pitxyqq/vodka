@@ -1029,6 +1029,7 @@ fn sweep() {
     crate::memory::trim_idle();
     crate::shadow::let_go_idle();
     crate::allocators::trim_idle();
+    crate::rt::trim_live_tables();
     crate::heaps::trim_idle_card_spare();
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
