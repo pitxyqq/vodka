@@ -4,7 +4,15 @@
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
 
-> **vodka-community** — this fork ([pitxyqq/vodka-community](https://github.com/pitxyqq/vodka-community)) starts from the latest upstream release and adds a curated, test-checked set of open upstream pull requests on top, aimed at 8 GB-class NVIDIA cards. It does not replace upstream: fixes that prove out here are also proposed back upstream (see [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822)). Everything below this section is upstream VODKA's own documentation and applies unchanged.
+> **vodka-community** — this fork ([pitxyqq/vodka-community](https://github.com/pitxyqq/vodka-community)) starts from the latest upstream release and adds a curated, test-checked set of open upstream pull requests on top. **It is built mainly for low-spec systems — 8 GB-class NVIDIA cards first.** It does not replace upstream: fixes that prove out here are also proposed back upstream (see [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822)). Everything below this section is upstream VODKA's own documentation and applies unchanged.
+>
+> **Focus: low-spec first.**
+> This fork exists for cards where upstream's console-sized budgets simply do not fit. On an 8 GB card the stock build spends whole sessions past its DXGI budget, paging to system RAM until frame times collapse or the device is removed. The priority order here is deliberate:
+> 1. **Stay under the OS budget.** Every gated pool stops earlier, idle card copies demote to system RAM, and empty heaps are released instead of retained — a stable frame under budget beats a higher average that ends in a hitch spiral or a device removal.
+> 2. **Protect what is on screen.** Far and background textures give way before near ones: the card-only pressure cap and the kept-mip floor keep interiors, faces and nearby geometry sharp while distant detail steps down.
+> 3. **No silent visual regressions.** Anything this fork turns down by default (lighting splits on NVIDIA, category caps, placement caps) can be turned back on with a documented environment variable; defaults err toward a correct, stable image over a benchmark number.
+>
+> If you have a 16 GB+ card and want maximum settings headroom, upstream VODKA is the better default. This fork's trade-offs are tuned for the cards it was built and live-tested on (RTX 5060 8 GB, Series S profile), and larger cards get the same protections when run with a capped budget there too.
 >
 > **Included on top of upstream v0.7.5:**
 > - **VRAM budget enforcement on tight cards** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #547/#975): wider target margin, copy-placement cap with upscaler reserve, shadow demotion to system RAM under pressure, idle heap/copy trimming — the card stays under its DXGI budget instead of paging into a device removal.
