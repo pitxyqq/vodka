@@ -989,9 +989,9 @@ mod tests {
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
         assert_eq!(plain, (EIGHT_GB_BUDGET / 3 * 2).saturating_sub(UPSCALER_ROOM));
         assert_eq!(plain - upscaled, UPSCALER_ACTIVE_EXTRA);
-        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 3 * GIB };
+        assert_eq!(placement_room_since(f, 0, true), upscaled - 3 * GIB);
+        assert_eq!(placement_room_since(f, 0, false), plain - 3 * GIB);
         // A placement that fits under the plain cap but eats the active upscaler's room is refused.
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);

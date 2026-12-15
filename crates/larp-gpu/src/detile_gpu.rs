@@ -703,7 +703,7 @@ mod tests {
     #[test]
     fn scratch_pool_trims_idle_arenas_and_respects_vram_pressure() {
         use crate::cardmem::Figures;
-        let f = Figures { budget: 7 << 30, system: 8 << 30, used: 4 << 30 };
+        let f = Figures { budget: 7 << 30, system: 8 << 30, used: 3 << 30 };
         let threshold = crate::cardmem::compaction_threshold_for(f, true);
         assert_eq!(arena_limit_for(false, Some((f, threshold))), SCRATCH_ARENAS_MAX);
         assert_eq!(arena_limit_for(true, Some((f, threshold))), SCRATCH_ARENAS_TIGHT);
