@@ -4,9 +4,9 @@
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
 
-## vodka-community — built for low-spec systems first
+## vodka-slim — built for low-spec systems first
 
-**This fork ([pitxyqq/vodka-community](https://github.com/pitxyqq/vodka-community)) starts from the latest upstream release and adds a curated, test-checked set of open upstream pull requests on top. **It is built mainly for low-spec systems — 8 GB-class NVIDIA cards first.** It does not replace upstream: fixes that prove out here are also proposed back upstream (see [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822)). Everything below this section is upstream VODKA's own documentation and applies unchanged.
+**This fork ([pitxyqq/vodka-slim](https://github.com/pitxyqq/vodka-slim)) starts from the latest upstream release and adds a curated, test-checked set of open upstream pull requests on top. **It is built mainly for low-spec systems — 8 GB-class NVIDIA cards first.** It does not replace upstream: fixes that prove out here are also proposed back upstream (see [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822)). Everything below this section is upstream VODKA's own documentation and applies unchanged.
 
 ### Focus: low-spec first
 This fork exists for cards where upstream's console-sized budgets simply do not fit. On an 8 GB card the stock build spends whole sessions past its DXGI budget, paging to system RAM until frame times collapse or the device is removed. The priority order here is deliberate:
