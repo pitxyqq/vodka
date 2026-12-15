@@ -120,7 +120,7 @@ pub(crate) struct Figures {
 
 impl Figures {
     /// What the layer aims to stay under: the budget less a margin. On a
-    /// tight-budget card (under [`SHARE_UNDER`]) the margin is a tenth of
+    /// tight-budget card (under [`SHARE_UNDER`]) the margin is an eighth of
     /// the budget, at least [`MARGIN_TIGHT`]: what no pool names (the
     /// runtime's and the driver's own) grows into a thin margin there, and
     /// past the budget the system pages until the device is removed, so the
@@ -129,7 +129,7 @@ impl Figures {
     /// (LarpCity PR #5691; tight margin adapted from skuza-oss/vodka #547.)
     pub(crate) fn target(&self) -> u64 {
         let margin = if self.budget < SHARE_UNDER {
-            (self.budget / 10).max(MARGIN_TIGHT)
+            (self.budget / 8).max(MARGIN_TIGHT)
         } else {
             (self.budget / 32).max(MARGIN_LEAST)
         };
@@ -155,7 +155,11 @@ impl Figures {
     /// for given: [`MOST_PRESSURE`] by default, [`CARD_OVER_MOST`] capped.
     fn pressure_floor_capped(&self, over_budget: u32) -> u32 {
         if self.over_budget() {
-            over_budget
+            if over_budget == CARD_OVER_MOST && self.used > self.budget + (256 << 20) {
+                3
+            } else {
+                over_budget
+            }
         } else if self.budget != 0 && self.used > self.target() {
             CARD_OVER_MOST
         } else {
@@ -187,11 +191,11 @@ const MARGIN_LEAST: u64 = 160 << 20;
 /// The least margin on a tight-budget card ([`Figures::target`]): a twelfth
 /// of the budget there is usually the wider term; this binds small budgets.
 /// (Adapted from skuza-oss/vodka #547.)
-const MARGIN_TIGHT: u64 = 512 << 20;
+const MARGIN_TIGHT: u64 = 640 << 20;
 /// The bounds of [`Figures::reserve`], and its tight-budget value.
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
-const RESERVE_TIGHT: u64 = 128 << 20;
+const RESERVE_TIGHT: u64 = 96 << 20;
 
 /// How long figures are held when no frame begins (a load).
 const HELD: Duration = Duration::from_millis(50);
@@ -747,7 +751,7 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 const UPSCALER_ACTIVE_EXTRA: u64 = 256 << 20;
 
 /// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget (three quarters on a tight card), less
+/// fifths of the budget (two thirds on a tight card), less
 /// [UPSCALER_ROOM] on a card under
 /// [`SHARE_UNDER`] — always there, even before Ray Reconstruction or frame
 /// generation arms, plus [`UPSCALER_ACTIVE_EXTRA`] while one is active. A
@@ -757,7 +761,7 @@ fn placement_cap(budget: u64, upscaler: bool) -> u64 {
     let cap = budget / 10 * 8;
     if budget < SHARE_UNDER {
         let reserve = if upscaler { UPSCALER_ROOM + UPSCALER_ACTIVE_EXTRA } else { UPSCALER_ROOM };
-        (budget / 4 * 3).saturating_sub(reserve)
+        (budget / 3 * 2).saturating_sub(reserve)
     } else {
         cap
     }
@@ -983,7 +987,7 @@ mod tests {
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
         let plain = placement_cap(EIGHT_GB_BUDGET, false);
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(plain, (EIGHT_GB_BUDGET / 4 * 3).saturating_sub(UPSCALER_ROOM));
+        assert_eq!(plain, (EIGHT_GB_BUDGET / 3 * 2).saturating_sub(UPSCALER_ROOM));
         assert_eq!(plain - upscaled, UPSCALER_ACTIVE_EXTRA);
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
         assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
@@ -1007,7 +1011,7 @@ mod tests {
         // (LarpCity PR #5691: a thirty-second there; skuza-oss/vodka #547:
         // a twelfth, at least MARGIN_TIGHT, on a tight-budget card.)
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
-        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 10).max(MARGIN_TIGHT));
+        assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 8).max(MARGIN_TIGHT));
         assert_eq!(f.reserve(), RESERVE_TIGHT);
         let big = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
         assert_eq!(big.target(), 16 * GIB - (16 * GIB / 32).max(MARGIN_LEAST));
@@ -1134,9 +1138,9 @@ mod tests {
     fn a_small_cards_target_keeps_the_tight_margin() {
         let f = |budget: u64| Figures { budget, system: budget, used: 0 };
         // A 6 GB laptop's budget: 5226 MB, a twelfth under it on a tight card.
-        assert_eq!(f(5226 << 20).target(), (5226 << 20) - ((5226 << 20) / 10).max(MARGIN_TIGHT));
+        assert_eq!(f(5226 << 20).target(), (5226 << 20) - ((5226 << 20) / 8).max(MARGIN_TIGHT));
         // A small budget keeps the tight least margin.
-        assert_eq!(f(4096 << 20).target(), (4096 - 512) << 20);
+        assert_eq!(f(4096 << 20).target(), (4096 - 640) << 20);
         // A large one a thirty-second.
         assert_eq!(f(16 << 30).target(), (16 << 30) - (512 << 20));
     }

@@ -2657,7 +2657,7 @@ impl Store {
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| {
         if target < (8 << 30) {
-            128 << 20
+            64 << 20
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
         }
@@ -4422,8 +4422,8 @@ mod kept_limit_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 128 << 20);
+        assert_eq!(kept_limit(0, None), 64 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 64 << 20);
         assert_eq!(kept_limit(9600 << 20, None), 400 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);

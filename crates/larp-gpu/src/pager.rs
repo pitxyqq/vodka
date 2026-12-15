@@ -414,7 +414,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a quarter of the lesser
+/// present. For an adapter under 10 GiB, otherwise use a fifth of the lesser
 /// of its dedicated memory and the current process budget, rounded to 64 KiB.
 ///
 /// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
@@ -430,7 +430,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical == 0 {
         return 0;
     }
-    let divisor = if physical < (10 << 30) { 4 } else { 3 };
+    let divisor = if physical < (10 << 30) { 5 } else { 3 };
     let third = (process_budget.min(physical) / divisor) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
@@ -2354,8 +2354,8 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 4) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 3 << 29);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 5) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), ((6 << 30) / 5) & !0xFFFF);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
@@ -2372,7 +2372,7 @@ mod tests {
         // Any card size: a third, at most 3000 MB.
         assert_eq!(auto_category_target(0, 10302 * MIB, 12 << 30, true), 3000 * MIB);
         assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
-        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 4) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 5) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 0, true), 0);
     }
 

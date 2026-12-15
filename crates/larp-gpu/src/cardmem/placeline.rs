@@ -94,7 +94,7 @@ pub(crate) fn mover() {
     if let Some(f) = super::figures()
         && f.used > f.target()
     {
-        let (idle_ms, idle_frames, budget_bytes) = if f.used > f.budget + (256 << 20) { (1_000, 15, PER_FRAME * 4) } else if f.used > f.budget { (2_000, 30, PER_FRAME * 2) } else { (5_000, 60, PER_FRAME) };
+        let (idle_ms, idle_frames, budget_bytes) = if f.used > f.budget + (256 << 20) { (500, 8, PER_FRAME * 6) } else if f.used > f.budget { (1_000, 15, PER_FRAME * 4) } else { (2_000, 30, PER_FRAME * 2) };
         let demoted = crate::shadow::demote_cold(budget_bytes, idle_ms, idle_frames);
         if demoted != 0 {
             tracing::debug!(
