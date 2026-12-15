@@ -67,7 +67,7 @@ const STEP: u64 = 64 << 10;
 /// Let buffers made every frame keep reusing the spare under pressure.
 const SPARE_IDLE_MS: u64 = 5_000;
 /// VGLALALA's vodka-rdna 9cd83d07: one sweep interval past the budget.
-const OVER_BUDGET_IDLE_MS: u64 = 1_000;
+const OVER_BUDGET_IDLE_MS: u64 = 250;
 
 /// A heap's size for [`Kind::CardTilesFixed`]. Port of the standalone
 /// fixed-heap sizing of LarpCity PR #5692 (commit `15e0c686`), without the
@@ -726,15 +726,20 @@ pub(crate) fn trim_idle_card_spare() {
     let released = CARD_KINDS.map(|kind| {
         let mut pool = pool(kind);
         let growth = pool.growth;
-        let spare = pool.heaps.iter_mut()
-            .find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms)))
-            .and_then(Option::take);
-        (kind, spare)
+        let keep = if f.over_budget() { 4 } else { 1 };
+        let mut spares = Vec::new();
+        for _ in 0..keep {
+            let Some(slot) = pool.heaps.iter_mut().find(|h| h.as_ref().is_some_and(|h| trim_card_spare(growth, h.empty(), h.empty_since, now, idle_ms))) else { break };
+            spares.push(slot.take());
+        }
+        (kind, spares)
     });
     // This sweep only runs at or above target. Reclaim before returning,
     // even if the next memory sample would allow deferral again.
-    for (kind, spare) in released {
-        release(kind, spare);
+    for (kind, spares) in released {
+        for spare in spares {
+            release(kind, spare);
+        }
     }
 }
 
