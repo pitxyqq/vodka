@@ -4,27 +4,29 @@
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
 
-> **vodka-community** — this fork ([pitxyqq/vodka-community](https://github.com/pitxyqq/vodka-community)) starts from the latest upstream release and adds a curated, test-checked set of open upstream pull requests on top. **It is built mainly for low-spec systems — 8 GB-class NVIDIA cards first.** It does not replace upstream: fixes that prove out here are also proposed back upstream (see [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822)). Everything below this section is upstream VODKA's own documentation and applies unchanged.
->
-> **Focus: low-spec first.**
-> This fork exists for cards where upstream's console-sized budgets simply do not fit. On an 8 GB card the stock build spends whole sessions past its DXGI budget, paging to system RAM until frame times collapse or the device is removed. The priority order here is deliberate:
-> 1. **Stay under the OS budget.** Every gated pool stops earlier, idle card copies demote to system RAM, and empty heaps are released instead of retained — a stable frame under budget beats a higher average that ends in a hitch spiral or a device removal.
-> 2. **Protect what is on screen.** Far and background textures give way before near ones: the card-only pressure cap and the kept-mip floor keep interiors, faces and nearby geometry sharp while distant detail steps down.
-> 3. **No silent visual regressions.** Anything this fork turns down by default (lighting splits on NVIDIA, category caps, placement caps) can be turned back on with a documented environment variable; defaults err toward a correct, stable image over a benchmark number.
->
-> If you have a 16 GB+ card and want maximum settings headroom, upstream VODKA is the better default. This fork's trade-offs are tuned for the cards it was built and live-tested on (RTX 5060 8 GB, Series S profile), and larger cards get the same protections when run with a capped budget there too.
->
-> **Included on top of upstream v0.7.5:**
-> - **VRAM budget enforcement on tight cards** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #547/#975): wider target margin, copy-placement cap with upscaler reserve, shadow demotion to system RAM under pressure, idle heap/copy trimming — the card stays under its DXGI budget instead of paging into a device removal.
-> - **Interior texture quality** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #2807/#2669/#516): card-only streaming pressure is capped so near textures stay sharp, card-raised thinning unwinds even with a full pool, and a kept-mip floor stops reload thrash.
-> - **Lighting-split colour striping fix** ([#2784](https://github.com/skuza-oss/vodka/pull/2784) sync-race root fix, plus the NVIDIA-scoped split defaults from #3040).
-> - **Launcher “Run as larp.exe” alias for clip recorders** ([#1822](https://github.com/skuza-oss/vodka/pull/1822)): opt-in hard-link alias so Medal labels clips correctly; never deletes a foreign `larp.exe`, and mirrors the GPU preference and shader-heap profile to the alias path.
-> - **Checked small fixes:** #2600 (texture-reader test), #2327 (zero-budget pressure samples), #2306 (F9 over-budget readout), #2770 (compaction allocations), #2886 (descriptor snapshot leak), #2329 (allocator leases), #2557 (launcher budget floor), #2311 (pending-copy heap-growth accounting), #2976 (pending pipeline records).
-> - **Enhanced low-VRAM tier:** earlier target stop, tighter placement/categories, and faster copy/heap unloading in the over-budget zone.
->
-> **Tested:** `cargo check -p larp` clean; `larp-gpu` suite 1078 passed / 0 failed; `larp` bin suite 111 passed; launcher suite 293 passed. Live-tested on an RTX 5060 8 GB (driver 621.47, Series S profile): stock sessions ran 7.3–7.9 GB against a ~6.7 GB budget and ended in a device removal; this build's summaries stay under budget with hundreds of MB of headroom, pressure level ≤ 2 from the card alone, and no split striping.
->
-> **Build:** `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3` (the same flags Americas Launcher uses); the result is `target\release\vodka.exe`. Keep `shader-replace` beside the executable.
+## vodka-community — built for low-spec systems first
+
+**This fork ([pitxyqq/vodka-community](https://github.com/pitxyqq/vodka-community)) starts from the latest upstream release and adds a curated, test-checked set of open upstream pull requests on top. **It is built mainly for low-spec systems — 8 GB-class NVIDIA cards first.** It does not replace upstream: fixes that prove out here are also proposed back upstream (see [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822)). Everything below this section is upstream VODKA's own documentation and applies unchanged.
+
+### Focus: low-spec first
+This fork exists for cards where upstream's console-sized budgets simply do not fit. On an 8 GB card the stock build spends whole sessions past its DXGI budget, paging to system RAM until frame times collapse or the device is removed. The priority order here is deliberate:
+1. **Stay under the OS budget.** Every gated pool stops earlier, idle card copies demote to system RAM, and empty heaps are released instead of retained — a stable frame under budget beats a higher average that ends in a hitch spiral or a device removal.
+2. **Protect what is on screen.** Far and background textures give way before near ones: the card-only pressure cap and the kept-mip floor keep interiors, faces and nearby geometry sharp while distant detail steps down.
+3. **No silent visual regressions.** Anything this fork turns down by default (lighting splits on NVIDIA, category caps, placement caps) can be turned back on with a documented environment variable; defaults err toward a correct, stable image over a benchmark number.
+
+If you have a 16 GB+ card and want maximum settings headroom, upstream VODKA is the better default. This fork's trade-offs are tuned for the cards it was built and live-tested on (RTX 5060 8 GB, Series S profile), and larger cards get the same protections when run with a capped budget there too.
+
+### Included on top of upstream v0.7.5
+- **VRAM budget enforcement on tight cards** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #547/#975): wider target margin, copy-placement cap with upscaler reserve, shadow demotion to system RAM under pressure, idle heap/copy trimming — the card stays under its DXGI budget instead of paging into a device removal.
+- **Interior texture quality** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #2807/#2669/#516): card-only streaming pressure is capped so near textures stay sharp, card-raised thinning unwinds even with a full pool, and a kept-mip floor stops reload thrash.
+- **Lighting-split colour striping fix** ([#2784](https://github.com/skuza-oss/vodka/pull/2784) sync-race root fix, plus the NVIDIA-scoped split defaults from #3040).
+- **Launcher “Run as larp.exe” alias for clip recorders** ([#1822](https://github.com/skuza-oss/vodka/pull/1822)): opt-in hard-link alias so Medal labels clips correctly; never deletes a foreign `larp.exe`, and mirrors the GPU preference and shader-heap profile to the alias path.
+- **Checked small fixes:** #2600 (texture-reader test), #2327 (zero-budget pressure samples), #2306 (F9 over-budget readout), #2770 (compaction allocations), #2886 (descriptor snapshot leak), #2329 (allocator leases), #2557 (launcher budget floor), #2311 (pending-copy heap-growth accounting), #2976 (pending pipeline records).
+- **Enhanced low-VRAM tier:** earlier target stop, tighter placement/categories, and faster copy/heap unloading in the over-budget zone.
+
+### Tested `cargo check -p larp` clean; `larp-gpu` suite 1078 passed / 0 failed; `larp` bin suite 111 passed; launcher suite 293 passed. Live-tested on an RTX 5060 8 GB (driver 621.47, Series S profile): stock sessions ran 7.3–7.9 GB against a ~6.7 GB budget and ended in a device removal; this build's summaries stay under budget with hundreds of MB of headroom, pressure level ≤ 2 from the card alone, and no split striping.
+
+### Build `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3` (the same flags Americas Launcher uses); the result is `target\release\vodka.exe`. Keep `shader-replace` beside the executable.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
