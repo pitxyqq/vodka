@@ -57,6 +57,12 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VODKA_SOURCE_COMMIT");
     let commit = env::var("VODKA_SOURCE_COMMIT").unwrap_or_else(|_| "dev".into());
     println!("cargo:rustc-env=VODKA_SOURCE_COMMIT={commit}");
+    // Mods such as Menyoo and ReShade put a dxgi.dll beside vodka.exe, which is
+    // this launcher's folder too. Load the launcher's own imports from System32
+    // only (LOAD_LIBRARY_SEARCH_SYSTEM32), so they reach the game and not it.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
+    }
     emit_shipped_shaders();
     tauri_build::build();
 }
