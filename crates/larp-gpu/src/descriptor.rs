@@ -2475,23 +2475,26 @@ mod stripe_line_tests {
     }
 
     /// cargo test bench_table_reads -- --ignored --nocapture: records read
-    /// in runs of 24 from tables spread over a 64 MiB heap, as draws do,
-    /// on 8 threads while one thread writes records elsewhere.
+    /// in runs of 24 (`BENCH_RUN`) from tables spread over a 64 MiB heap,
+    /// as draws do, on 8 threads while one thread writes records elsewhere
+    /// as fast as it can (its writes are counted too).
     #[test]
     #[ignore]
     fn bench_table_reads() {
         // BENCH_SLOTS: heap size in slots (64 MiB by default; 65536 is 2 MiB, held in the L3 cache).
         let slots_n: usize = std::env::var("BENCH_SLOTS").ok().and_then(|v| v.parse().ok()).unwrap_or(2 << 20);
-        const RUN: usize = 24;
+        let run: usize = std::env::var("BENCH_RUN").ok().and_then(|v| v.parse().ok()).unwrap_or(24);
         let slots = heap(slots_n);
         let stop = AtomicBool::new(false);
         let total = std::sync::atomic::AtomicU64::new(0);
+        let writes = std::sync::atomic::AtomicU64::new(0);
         let secs = 3.0;
         std::thread::scope(|scope| {
             {
-                let (slots, stop) = (&slots, &stop);
+                let (slots, stop, writes) = (&slots, &stop, &writes);
                 scope.spawn(move || {
                     let mut x = 0x9e37_79b9_7f4a_7c15u64;
+                    let mut n = 0u64;
                     while !stop.load(Relaxed) {
                         x ^= x << 13;
                         x ^= x >> 7;
@@ -2499,7 +2502,9 @@ mod stripe_line_tests {
                         let k = x as usize % slots_n;
                         let _guard = writing(slots[k].0.as_ptr() as u64);
                         slots[k].0[1].store(x as u32, Relaxed);
+                        n += 1;
                     }
+                    writes.store(n, Relaxed);
                 });
             }
             for t in 0..8u64 {
@@ -2511,12 +2516,12 @@ mod stripe_line_tests {
                         x ^= x << 13;
                         x ^= x >> 7;
                         x ^= x << 17;
-                        let first = x as usize % (slots_n - RUN);
-                        for k in first..first + RUN {
+                        let first = x as usize % (slots_n - run);
+                        for k in first..first + run {
                             let words = read_record::<8>(slots[k].0.as_ptr() as u64);
                             sum = sum.wrapping_add(u64::from(words[1]));
                         }
-                        n += RUN as u64;
+                        n += run as u64;
                     }
                     std::hint::black_box(sum);
                     total.fetch_add(n, Relaxed);
@@ -2526,6 +2531,15 @@ mod stripe_line_tests {
             stop.store(true, Relaxed);
         });
         let n = total.load(Relaxed) as f64;
-        println!("table reads: {:.1} M records/s on 8 threads, {} slots (stripe {} bytes, {} stripes)", n / secs / 1e6, slots_n, std::mem::size_of::<Stripe>(), STRIPES);
+        let w = writes.load(Relaxed) as f64;
+        println!(
+            "table reads: {:.1} M records/s on 8 threads, writes {:.2} M/s, run {}, {} slots (stripe {} bytes, {} stripes)",
+            n / secs / 1e6,
+            w / secs / 1e6,
+            run,
+            slots_n,
+            std::mem::size_of::<Stripe>(),
+            STRIPES
+        );
     }
 }
