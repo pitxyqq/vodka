@@ -18,7 +18,7 @@ It is an unofficial fork of VODKA by **skuza**, kept in step with upstream relea
 
 [Measured independently](https://github.com/skuza-oss/vodka/pull/3040#issuecomment-7749263045) on v0.7.5 with [#3040](https://github.com/skuza-oss/vodka/pull/3040), the VRAM part of this fork: same save and route, one run each. It saves memory rather than raising the frame rate.
 
-The current `main` adds more on top of v0.7.6. It passes the automated tests but has **not been measured in the game yet**. [Your numbers](https://github.com/pitxyqq/vodka-slim/issues/new/choose) are welcome, good or bad.
+v0.7.6-slim.4 adds more on top of that. In its first 36-minute session on an RTX 5060 8 GB, VRAM was at or over the limit 11% of the time, against 43% in the session before it on the previous version. Those two sessions took **different routes**, so treat this as a first impression, not a benchmark. [Your numbers](https://github.com/pitxyqq/vodka-slim/issues/new/choose) are welcome, good or bad.
 
 **Is it for you?**
 - **Yes:** an NVIDIA RTX card with 8 GB. It is developed on an RTX 5060 8 GB with the Series S profile.
@@ -29,7 +29,7 @@ The current `main` adds more on top of v0.7.6. It passes the automated tests but
 
 You need Windows 10 or 11 and your own copy of the game.
 
-1. Open [Releases](https://github.com/pitxyqq/vodka-slim/releases) and download `vodka-slim-setup.exe` from the newest one. Prefer no installer? Extract `vodka-win64.zip` to a new folder instead.
+1. Download [`vodka-slim-setup.exe`](https://github.com/pitxyqq/vodka-slim/releases/latest/download/vodka-slim-setup.exe). Prefer no installer? Extract [`vodka-win64.zip`](https://github.com/pitxyqq/vodka-slim/releases/latest/download/vodka-win64.zip) to a new folder instead. Older versions are under [Releases](https://github.com/pitxyqq/vodka-slim/releases).
 2. Start vodka-slim and choose your game folder.
 3. Install the recommended files under **Runtimes**, then play.
 
@@ -82,7 +82,7 @@ Fixes that prove out here are offered to upstream, such as [#3040](https://githu
 - **Less CPU work per frame:** [#3348](https://github.com/skuza-oss/vodka/pull/3348), [#3332](https://github.com/skuza-oss/vodka/pull/3332), [#3405](https://github.com/skuza-oss/vodka/pull/3405), [#3484](https://github.com/skuza-oss/vodka/pull/3484), [#3450](https://github.com/skuza-oss/vodka/pull/3450), [#3419](https://github.com/skuza-oss/vodka/pull/3419), [#3396](https://github.com/skuza-oss/vodka/pull/3396), [#3391](https://github.com/skuza-oss/vodka/pull/3391), [#3331](https://github.com/skuza-oss/vodka/pull/3331), [#3411](https://github.com/skuza-oss/vodka/pull/3411), [#3299](https://github.com/skuza-oss/vodka/pull/3299), [#3432](https://github.com/skuza-oss/vodka/pull/3432), [#3434](https://github.com/skuza-oss/vodka/pull/3434), [#3443](https://github.com/skuza-oss/vodka/pull/3443), [#3456](https://github.com/skuza-oss/vodka/pull/3456), [#3457](https://github.com/skuza-oss/vodka/pull/3457), [#3461](https://github.com/skuza-oss/vodka/pull/3461), [#3477](https://github.com/skuza-oss/vodka/pull/3477), [#2954](https://github.com/skuza-oss/vodka/pull/2954). Command lists now close on the worker threads; `LARP_DEFER_CLOSE=1` restores the old order.
 - **Correctness:** [#3295](https://github.com/skuza-oss/vodka/pull/3295), [#3327](https://github.com/skuza-oss/vodka/pull/3327), [#3341](https://github.com/skuza-oss/vodka/pull/3341), [#3431](https://github.com/skuza-oss/vodka/pull/3431). **Clearer memory figures in the log and F9:** [#3308](https://github.com/skuza-oss/vodka/pull/3308), [#3423](https://github.com/skuza-oss/vodka/pull/3423), [#3426](https://github.com/skuza-oss/vodka/pull/3426).
 
-This update passes `cargo check` and the `larp-gpu` (1317), `larp-hle` (510) and `larp` (124) tests, except the three `v072_cache_compat` pins that already differed before it, with the same hashes: existing shader caches stay valid. It has not been measured in the game yet.
+This update passes `cargo check` and the `larp-gpu` (1317), `larp-hle` (510) and `larp` (124) tests, except the three `v072_cache_compat` pins that already differed before it, with the same hashes. A new version can still prepare the shaders again, which took about 20 minutes on an i5-14400F.
 
 </details>
 
