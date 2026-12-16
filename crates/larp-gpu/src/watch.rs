@@ -2821,6 +2821,10 @@ struct OwnSlot {
     /// Its thread ended during a read (a [`Reading`] dropped later by one
     /// of the thread's own destructors): the read frees the slot.
     orphan: AtomicBool,
+    /// Reads begun in this slot (tests: both ways were taken). Per slot,
+    /// so that counting adds no line shared between readers.
+    #[cfg(test)]
+    reads: AtomicU64,
 }
 
 static OWN: [OwnSlot; OWN_SLOTS] = [const {
@@ -2829,6 +2833,8 @@ static OWN: [OwnSlot; OWN_SLOTS] = [const {
         end: AtomicUsize::new(0),
         taken: AtomicBool::new(false),
         orphan: AtomicBool::new(false),
+        #[cfg(test)]
+        reads: AtomicU64::new(0),
     }
 }; OWN_SLOTS];
 
@@ -2882,25 +2888,41 @@ fn read_own(at: usize, end: usize) -> Option<&'static OwnSlot> {
     if end <= at {
         return None;
     }
+    // A change already registered: the list at once. Published in the slot
+    // first, the read would only back out of it again, taking the lock once
+    // more to tell the change ([`end_own`]). Only a first look: a change
+    // counted after it is seen by the check after publishing.
+    if CHANGES_LIVE.load(Ordering::Relaxed) != 0 {
+        return None;
+    }
     let slot = own_slot()?;
     if slot.end.load(Ordering::Relaxed) != 0 {
         // Taken twice by one thread: the list keeps the second.
         return None;
     }
+    publish_own(slot, at, end)
+}
+
+/// Publishes a read of `[at, end)` in `slot` (this thread's, empty), then
+/// looks at the count: `None`, the slot emptied again, if a change is
+/// registered.
+fn publish_own(slot: &'static OwnSlot, at: usize, end: usize) -> Option<&'static OwnSlot> {
     slot.at.store(at, Ordering::Relaxed);
     slot.end.store(end, Ordering::SeqCst);
     if CHANGES_LIVE.load(Ordering::SeqCst) == 0 {
         #[cfg(test)]
-        OWN_TAKEN.fetch_add(1, Ordering::Relaxed);
+        slot.reads.fetch_add(1, Ordering::Relaxed);
         return Some(slot);
     }
     end_own(slot);
     None
 }
 
-/// Reads begun in a thread's own slot (tests: both ways were taken).
+/// Reads begun in threads' own slots (tests: both ways were taken).
 #[cfg(test)]
-static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+fn own_taken() -> u64 {
+    OWN.iter().map(|s| s.reads.load(Ordering::Relaxed)).sum()
+}
 
 /// Ends a read in a thread's slot; a change waiting for it is told.
 fn end_own(slot: &OwnSlot) {
@@ -4638,6 +4660,19 @@ mod own_read_tests {
         assert!(title_memory_reading_now(at + 4096, 16).is_some());
     }
 
+    /// The check after publishing: a change counted after the first look
+    /// (here: before publishing, on bytes the read does not touch) still
+    /// sends the read to the list, its slot emptied again.
+    #[test]
+    fn a_change_counted_after_the_first_look_still_sends_the_read_to_the_list() {
+        let at = BASE + 0x500_0000;
+        let slot = own_slot().expect("a free slot");
+        let change = title_memory_remapping(at + 0x10_0000, 4096);
+        assert!(publish_own(slot, at, at + 64).is_none(), "a read stayed in its slot with a change registered");
+        assert_eq!(slot.end.load(SeqCst), 0, "the slot was not emptied");
+        drop(change);
+    }
+
     #[test]
     fn slots_of_ended_threads_are_taken_again() {
         // More threads than slots, one after another: each ends before the
@@ -4685,7 +4720,7 @@ mod own_read_tests {
         let changing: [AtomicBool; BLOCKS] = std::array::from_fn(|_| AtomicBool::new(false));
         let stop = AtomicBool::new(false);
         let (reads, refused, changes) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
-        let own_before = OWN_TAKEN.load(SeqCst);
+        let own_before = own_taken();
         std::thread::scope(|scope| {
             for t in 0..6 {
                 let (readers, changing, stop, reads, refused) = (&readers, &changing, &stop, &reads, &refused);
@@ -4732,7 +4767,7 @@ mod own_read_tests {
             std::thread::sleep(Duration::from_secs(3));
             stop.store(true, SeqCst);
         });
-        let (r, c, own) = (reads.load(SeqCst), changes.load(SeqCst), OWN_TAKEN.load(SeqCst) - own_before);
+        let (r, c, own) = (reads.load(SeqCst), changes.load(SeqCst), own_taken() - own_before);
         assert!(r > 1000 && c > 100, "too little contention to tell: {r} reads, {c} changes");
         assert!(own > 100 && own < r, "both ways should be taken: {own} of {r} reads in own slots");
         assert_eq!(CHANGES_LIVE.load(SeqCst), 0);
@@ -4744,15 +4779,38 @@ mod own_read_tests {
     #[test]
     #[ignore]
     fn bench_reads_in_place_own_slots_against_the_list() {
-        fn run(own: bool) -> f64 {
+        /// `remap`: a change of bytes no reader reads is held on another
+        /// thread for the whole run.
+        fn run(own: bool, remap: bool) -> f64 {
             const THREADS: usize = 8;
             const EACH: usize = 400_000;
+            let (held, done) = (AtomicBool::new(false), AtomicBool::new(false));
+            std::thread::scope(|outer| {
+                if remap {
+                    let (held, done) = (&held, &done);
+                    outer.spawn(move || {
+                        let _c = title_memory_remapping(BASE + 0x1800_0000, 0x1000);
+                        held.store(true, SeqCst);
+                        while !done.load(SeqCst) {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    });
+                    while !held.load(SeqCst) {
+                        std::hint::spin_loop();
+                    }
+                }
+                let rate = run_readers(own, THREADS, EACH);
+                done.store(true, SeqCst);
+                rate
+            })
+        }
+        fn run_readers(own: bool, threads: usize, each: usize) -> f64 {
             let start = Instant::now();
             std::thread::scope(|scope| {
-                for t in 0..THREADS {
+                for t in 0..threads {
                     scope.spawn(move || {
                         let at = BASE + 0x800_0000 + t * 0x10_0000;
-                        for k in 0..EACH {
+                        for k in 0..each {
                             let end = at + 64 + (k & 63);
                             let r = if own { title_memory_reading_now(at, 64 + (k & 63)) } else { read_listed_now(at, end) };
                             std::hint::black_box(&r);
@@ -4760,11 +4818,14 @@ mod own_read_tests {
                     });
                 }
             });
-            (THREADS * EACH) as f64 / start.elapsed().as_secs_f64()
+            (threads * each) as f64 / start.elapsed().as_secs_f64()
         }
-        for round in 0..3 {
-            let (list, own) = (run(false), run(true));
-            println!("round {round}: list {:.1} M reads/s, own slots {:.1} M reads/s ({:.1}x)", list / 1e6, own / 1e6, own / list);
+        for remap in [false, true] {
+            for round in 0..3 {
+                let (list, own) = (run(false, remap), run(true, remap));
+                let with = if remap { "an unrelated change held" } else { "no change" };
+                println!("{with}, round {round}: list {:.1} M reads/s, own slots {:.1} M reads/s ({:.2}x)", list / 1e6, own / 1e6, own / list);
+            }
         }
     }
 }
