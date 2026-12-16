@@ -26,7 +26,8 @@ If you have a 16 GB+ card and want maximum settings headroom, upstream VODKA is 
 
 ### Tested `cargo check -p larp` clean; `larp-gpu` suite 1078 passed / 0 failed; `larp` bin suite 111 passed; launcher suite 293 passed. Live-tested on an RTX 5060 8 GB (driver 621.47, Series S profile): stock sessions ran 7.3–7.9 GB against a ~6.7 GB budget and ended in a device removal; this build's summaries stay under budget with hundreds of MB of headroom, pressure level ≤ 2 from the card alone, and no split striping.
 
-### Build `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3` (the same flags Americas Launcher uses); the result is `target\release\vodka.exe`. Keep `shader-replace` beside the executable.
+### Build
+Run `install-vodka-slim.cmd` from this repo on Windows — it finds or clones this fork into Americas Launcher's source folder, updates it to the latest `main`, and builds it. Manual equivalent: `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3` (the same flags Americas Launcher uses); the result is `target\release\vodka.exe`. Keep `shader-replace` beside the executable.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
