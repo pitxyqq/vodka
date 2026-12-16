@@ -73,7 +73,25 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
 
 <details>
-<summary>Added on top of v0.7.6, with every pull request</summary>
+<summary>Added in v0.7.6-slim.5, with every pull request</summary>
+
+Figures here are the pull request authors' own. This update as a whole has not been measured in the game yet.
+
+- **VRAM:** a texture pool that was raised for a busy scene comes back down once the card is past its target ([#3521](https://github.com/skuza-oss/vodka/pull/3521)). Screen-sized 8-bit targets no longer share memory with others on cards under 10 GB, which fixes the coloured bands in the Focus view ([#2434](https://github.com/skuza-oss/vodka/pull/2434)). A budget reported as zero while the game starts is ignored ([#3546](https://github.com/skuza-oss/vodka/pull/3546)).
+- **Fewer stalls:** the threads that build command lists always run above normal priority again ([#2352](https://github.com/skuza-oss/vodka/pull/2352)), which matters most on CPUs without many spare cores. `LARP_THIN_PRIORITY=normal-unthrottled` still turns that off. Texture uploads and memory release no longer queue up behind one lock ([#2796](https://github.com/skuza-oss/vodka/pull/2796)), and the submitting thread waits less in other places ([#1294](https://github.com/skuza-oss/vodka/pull/1294), [#1119](https://github.com/skuza-oss/vodka/pull/1119), [#2858](https://github.com/skuza-oss/vodka/pull/2858), [#1210](https://github.com/skuza-oss/vodka/pull/1210)).
+- **Shorter shader preparation:** it makes only the pipelines that **Play** would ask for, and reads the history as a stream (the preparation part of [#3549](https://github.com/skuza-oss/vodka/pull/3549), and [#2048](https://github.com/skuza-oss/vodka/pull/2048)). With the whole pull request, its author measured 350 s down to about 190 s, and peak memory from 18.3 GB down to 10.6 GB, on an RTX 3070.
+- **Image fixes:** car windows no longer break into squares while the camera turns ([#3449](https://github.com/skuza-oss/vodka/pull/3449), which builds on [#2259](https://github.com/skuza-oss/vodka/pull/2259); tested by its author on an RTX 5060 8 GB). Mirrors no longer get black patches with the lighting split on ([#3543](https://github.com/skuza-oss/vodka/pull/3543)). Idle memory copies are refreshed before they are used again ([#2757](https://github.com/skuza-oss/vodka/pull/2757)), and [#3547](https://github.com/skuza-oss/vodka/pull/3547).
+- **Less CPU work and memory:** [#2932](https://github.com/skuza-oss/vodka/pull/2932), [#2143](https://github.com/skuza-oss/vodka/pull/2143), [#1693](https://github.com/skuza-oss/vodka/pull/1693), [#1248](https://github.com/skuza-oss/vodka/pull/1248), [#1465](https://github.com/skuza-oss/vodka/pull/1465), [#2069](https://github.com/skuza-oss/vodka/pull/2069), [#1090](https://github.com/skuza-oss/vodka/pull/1090).
+- **Less disk use over time:** saved pipelines that no recent version lists and no run has read for 14 days are removed. Adapted from [#2607](https://github.com/skuza-oss/vodka/pull/2607). Nothing is removed in the first 14 days. `LARP_CACHE_MAX_AGE_DAYS=0` keeps everything.
+- **Clearer diagnostics:** the hitch line in the log now says whether the game waited for a pipeline ([#3555](https://github.com/skuza-oss/vodka/pull/3555)) or for command lists, and which kind of wait it was. The Perf Advisor gives fewer false memory warnings ([#3508](https://github.com/skuza-oss/vodka/pull/3508)).
+- **Small fixes:** [#2137](https://github.com/skuza-oss/vodka/pull/2137), [#2509](https://github.com/skuza-oss/vodka/pull/2509), [#2075](https://github.com/skuza-oss/vodka/pull/2075), [#2074](https://github.com/skuza-oss/vodka/pull/2074).
+
+It passes the `larp-gpu` (1360), `larp-hle` (511), `larp` (124) and launcher tests, except the three `v072_cache_compat` pins that already differed. Translated shaders from v0.7.6-slim.4 are kept, apart from the one behind the car-window fix.
+
+</details>
+
+<details>
+<summary>Added in v0.7.6-slim.1 to slim.4, with every pull request</summary>
 
 - **Empty video memory goes back sooner:** geometry tiles get their own 4 MiB heaps ([#2457](https://github.com/skuza-oss/vodka/pull/2457)), so one tile no longer keeps a whole 64 MiB heap alive. Idle buffer, geometry and texture heaps are released while the card is *near* its budget, not only once it is past it (texture heaps adapted from [#3277](https://github.com/skuza-oss/vodka/pull/3277)).
 - **Middle-distance textures come back first:** just past its target an 8 GB card now thins only the far texture bands. The middle band gives way in the half of the margin next to the budget.

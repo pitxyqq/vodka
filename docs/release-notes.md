@@ -11,14 +11,16 @@ On first start, choose your game folder and install the recommended files under 
 
 ## What's new
 
-- `play-without-launcher.cmd` starts the game without the launcher. It shares the launcher's saves and game folder.
-- The launcher's update check no longer fails when the newest full release has no ZIP. If you run a test build, it offers newer test builds too.
-- Mods that add a `dxgi.dll` beside `vodka.exe`, such as Menyoo and ReShade, no longer load into the launcher itself.
-- Empty video memory is released when the card gets near its limit, not only once it is past it.
-- Geometry no longer keeps mostly empty 64 MB blocks of video memory alive.
-- Middle-distance textures keep their detail longer. Far textures are reduced first.
-- 33 open upstream pull requests for memory, CPU work and bug fixes. The README lists each one.
-- The launcher now gets its updates from vodka-slim, so an update no longer replaces it with upstream VODKA.
+- **Fewer stalls.** The threads that prepare each frame run above normal priority again, and texture uploads, memory release and the submitting thread wait on each other less.
+- **Shorter shader preparation.** Only what **Play** would ask for is prepared. Translated shaders from v0.7.6-slim.4 are kept.
+- **VRAM comes back down.** A texture pool raised for a busy scene shrinks again once the card is past its target.
+- **Image fixes.** Car windows no longer break into squares while the camera turns, the Focus view no longer shows coloured bands on 8 GB cards, and mirrors no longer get black patches with the lighting split on.
+- **Less disk use over time.** Saved pipelines that no recent version lists and no run has read for 14 days are removed in the background. Nothing is removed in the first 14 days, and `LARP_CACHE_MAX_AGE_DAYS=0` keeps everything.
+- **Clearer log.** Hitch lines now say what the game was waiting for.
+
+Most of this comes from 29 open upstream pull requests. [The README](https://github.com/pitxyqq/vodka-slim#whats-different) lists each one.
+
+If you once set `LARP_THIN_PRIORITY=normal-unthrottled` in Windows, remove it: it switches the first improvement off.
 
 ## Check the download
 
