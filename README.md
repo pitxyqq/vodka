@@ -27,18 +27,31 @@ The current `main` adds more on top of v0.7.6. It passes the automated tests but
 
 ## Install
 
-You need Windows 10 or 11, [Git](https://git-scm.com), [Rust](https://rustup.rs) and the Visual Studio C++ build tools, because the script builds from source.
+You need Windows 10 or 11 and your own copy of the game.
 
-1. Download `install-vodka-slim.cmd` from the [latest release](https://github.com/pitxyqq/vodka-slim/releases/latest).
-2. Close the game and run the script. The build takes several minutes.
-3. Start the game from Americas Launcher or the Vodka launcher as usual.
+1. Open [Releases](https://github.com/pitxyqq/vodka-slim/releases) and download `vodka-slim-setup.exe` from the newest one. Prefer no installer? Extract `vodka-win64.zip` to a new folder instead.
+2. Start vodka-slim and choose your game folder.
+3. Install the recommended files under **Runtimes**, then play.
 
-Run it again to update. It uses Americas Launcher's `sources\vodka` folder and **discards local source changes there**.
+It needs no administrator rights and installs beside upstream VODKA, not over it. If upstream is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Updates come from this repository.
 
 <details>
-<summary>Build by hand</summary>
+<summary>Can I trust the download?</summary>
 
-Run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3`. The result is `target\release\vodka.exe`. Keep `shader-replace` beside it.
+Windows may warn that the publisher is unknown, because the files are not code-signed. You don't have to take our word for what is in them: [GitHub builds them](https://github.com/pitxyqq/vodka-slim/blob/main/.github/workflows/release.yml) from this public source and signs a record of the exact commit. With the [GitHub CLI](https://cli.github.com) you can check it:
+
+```
+gh attestation verify vodka-slim-setup.exe --repo pitxyqq/vodka-slim
+```
+
+</details>
+
+<details>
+<summary>Build it yourself</summary>
+
+Install [Git](https://git-scm.com), [Rust](https://rustup.rs) and the Visual Studio C++ build tools, close the game and run `install-vodka-slim.cmd`. It builds the latest `main` in Americas Launcher's `sources\vodka` folder and **discards local source changes there**. Run it again to update.
+
+By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3`. The result is `target\release\vodka.exe`. Keep `shader-replace` beside it.
 
 </details>
 
