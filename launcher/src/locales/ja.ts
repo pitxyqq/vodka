@@ -1304,6 +1304,8 @@ export default {
   "Try main VODKA": "本家 VODKA を試す",
   "Back to vodka-slim": "vodka-slim に戻す",
   "Main VODKA v{0}": "本家 VODKA v{0}",
+  "Main VODKA v{0} is available": "本家 VODKA v{0} が利用可能です",
+  "vodka-slim v{0} is available": "vodka-slim v{0} が利用可能です",
   "Switch to main VODKA v{0}?": "本家 VODKA v{0} に切り替えますか？",
   "Switch back to vodka-slim v{0}?": "vodka-slim v{0} に戻しますか？",
   "This installs the full game build from the main VODKA project. It does not have vodka-slim's fixes for 8 GB graphics cards.": "本家 VODKA プロジェクトの完全なゲームビルドをインストールします。8 GB グラフィックカード向けの vodka-slim の修正は含まれません。",

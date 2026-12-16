@@ -3,7 +3,7 @@ import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip
 import { applyGraphicsPreset } from './graphics-presets'
 import { handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
-import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showSwitchBuild, showUpdate, updateLocksClose, updateMenu } from './updates'
+import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, sawOtherBuild, showPreviousVersions, showSwitchBuild, showUpdate, updateLocksClose, updateMenu } from './updates'
 import { icons, pathsReady } from './controls'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
 import { setLanguage, t } from './i18n'
@@ -753,7 +753,10 @@ function mountShell(): void {
     setPlayWhenDone((event.target as HTMLInputElement).checked)
     updateChrome()
   }
-  el('update-menu')!.addEventListener('beforetoggle', drawUpdateUi)
+  el('update-menu')!.addEventListener('beforetoggle', event => {
+    if ((event as ToggleEvent).newState === 'closed') sawOtherBuild()
+    drawUpdateUi()
+  })
   for (const menu of app.querySelectorAll<HTMLElement>('.action-menu')) {
     menu.onclick = event => {
       const button = (event.target as Element).closest('button')

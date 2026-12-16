@@ -1601,6 +1601,8 @@ export default {
   "Try main VODKA": "試用主線 VODKA",
   "Back to vodka-slim": "返回 vodka-slim",
   "Main VODKA v{0}": "主線 VODKA v{0}",
+  "Main VODKA v{0} is available": "主線 VODKA v{0} 已推出",
+  "vodka-slim v{0} is available": "vodka-slim v{0} 已推出",
   "Switch to main VODKA v{0}?": "切換到主線 VODKA v{0}？",
   "Switch back to vodka-slim v{0}?": "返回 vodka-slim v{0}？",
   "This installs the full game build from the main VODKA project. It does not have vodka-slim's fixes for 8 GB graphics cards.": "這會安裝主線 VODKA 專案的完整遊戲版本。其中不含 vodka-slim 針對 8 GB 顯示卡的修正。",

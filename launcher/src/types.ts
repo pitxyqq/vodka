@@ -162,6 +162,8 @@ export interface UpdateInfo {
   source?: string
   /** Main VODKA's game build rather than a vodka-slim release. */
   main?: boolean
+  /** The newest release of the build that is not installed. */
+  other?: UpdateInfo | null
 }
 
 export interface UpdateProgress {

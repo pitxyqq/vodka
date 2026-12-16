@@ -1364,6 +1364,8 @@ export default {
   "Try main VODKA": "Ana VODKA'yı dene",
   "Back to vodka-slim": "vodka-slim'e dön",
   "Main VODKA v{0}": "Ana VODKA v{0}",
+  "Main VODKA v{0} is available": "Ana VODKA v{0} kullanıma sunuldu",
+  "vodka-slim v{0} is available": "vodka-slim v{0} kullanıma sunuldu",
   "Switch to main VODKA v{0}?": "Ana VODKA v{0} sürümüne geçilsin mi?",
   "Switch back to vodka-slim v{0}?": "vodka-slim v{0} sürümüne dönülsün mü?",
   "This installs the full game build from the main VODKA project. It does not have vodka-slim's fixes for 8 GB graphics cards.": "Ana VODKA projesinin tam oyun derlemesini kurar. vodka-slim'in 8 GB ekran kartlarına yönelik düzeltmelerini içermez.",

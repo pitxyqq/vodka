@@ -129,6 +129,9 @@ pub struct UpdateInfo {
     pub source: String,
     /// Main VODKA's game build rather than a vodka-slim release.
     pub main: bool,
+    /// The newest release of the build that is not installed, from [`check`].
+    /// Its `update_available` says whether it is newer than what is here.
+    pub other: Option<Box<UpdateInfo>>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -341,12 +344,23 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 /// The latest release of the build that is installed: main VODKA's for someone
-/// who switched to it, this fork's otherwise.
+/// who switched to it, this fork's otherwise. The other build is looked up as
+/// well; without an answer for it the check still stands.
 pub fn check(core: &Path) -> Result<UpdateInfo> {
-    match main_version(core) {
-        Some(installed) => check_main(Some(&installed)),
-        None => check_fork(),
-    }
+    let installed = main_version(core);
+    let (own, other) = std::thread::scope(|scope| {
+        let other = scope.spawn(|| if installed.is_some() { check_fork() } else { check_main(None) });
+        let own = match &installed {
+            Some(version) => check_main(Some(version)),
+            None => check_fork(),
+        };
+        (own, other.join())
+    });
+    Ok(with_other(own?, other.ok().and_then(Result::ok)))
+}
+
+fn with_other(own: UpdateInfo, other: Option<UpdateInfo>) -> UpdateInfo {
+    UpdateInfo { other: other.map(Box::new), ..own }
 }
 
 /// The release a switch to the other build would install.

@@ -1364,6 +1364,8 @@ export default {
   "Try main VODKA": "جرّب VODKA الرئيسي",
   "Back to vodka-slim": "العودة إلى vodka-slim",
   "Main VODKA v{0}": "VODKA الرئيسي v{0}",
+  "Main VODKA v{0} is available": "يتوفر VODKA الرئيسي v{0}",
+  "vodka-slim v{0} is available": "يتوفر vodka-slim v{0}",
   "Switch to main VODKA v{0}?": "هل تريد الانتقال إلى VODKA الرئيسي v{0}؟",
   "Switch back to vodka-slim v{0}?": "هل تريد العودة إلى vodka-slim v{0}؟",
   "This installs the full game build from the main VODKA project. It does not have vodka-slim's fixes for 8 GB graphics cards.": "سيثبّت هذا نسخة اللعبة الكاملة من مشروع VODKA الرئيسي، وهي لا تتضمن إصلاحات vodka-slim لبطاقات الرسومات بسعة 8 GB.",

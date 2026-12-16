@@ -126,6 +126,7 @@ fn any_info(source: Source, release: GitHubRelease, requested: Option<&str>) -> 
         checksums_url: Some(sums.browser_download_url.clone()),
         source: source.name().to_owned(),
         main: source == Source::Main,
+        other: None,
     })
 }
 
@@ -140,7 +141,8 @@ pub(super) fn newest(source: Source) -> Result<UpdateInfo> {
         .context("No release with a download was found")
 }
 
-/// Main VODKA's newest full release, next to the `installed` one of theirs.
+/// Main VODKA's newest full release, next to the `installed` one of theirs or,
+/// without one, to the upstream version this fork's release is based on.
 pub(super) fn newest_main(installed: Option<&str>) -> Result<UpdateInfo> {
     pick_main(fetch(Source::Main, list_suffix(Source::Main))?, installed)
         .context("No release with a download was found")
@@ -151,7 +153,8 @@ fn pick_main(releases: Vec<GitHubRelease>, installed: Option<&str>) -> Option<Up
         .into_iter()
         .filter_map(|r| info(Source::Main, r, None).ok())
         .max_by_key(|i| parse_semver(&i.latest_version))?;
-    newest.update_available = installed.is_none_or(|v| is_newer(v, &newest.latest_version));
+    let based_on = CURRENT_VERSION.split('-').next().unwrap_or_default();
+    newest.update_available = is_newer(installed.unwrap_or(based_on), &newest.latest_version);
     if let Some(version) = installed {
         newest.current_version = version.to_owned();
     }
@@ -387,16 +390,24 @@ mod tests {
             list[3].prerelease = true;
             list
         };
-        // Not on it yet: the newest is on offer even below this launcher's version.
-        let first = pick_main(vec![fixture(source, "v0.5.0")], None).unwrap();
-        assert!(first.update_available && first.main);
-        assert_eq!(first.current_version, CURRENT_VERSION);
+        // Not on it yet: news only once it is past the version this fork is based on.
+        let based_on = format!("v{}", CURRENT_VERSION.split('-').next().unwrap());
+        for (tag, news) in [("v0.5.0", false), (based_on.as_str(), false), ("v999.0.0", true)] {
+            let first = pick_main(vec![fixture(source, tag)], None).unwrap();
+            assert_eq!((first.update_available, first.main), (news, true), "{tag}");
+            assert_eq!(first.current_version, CURRENT_VERSION);
+        }
         // On it: compared with their installed version, not with this launcher.
         let update = pick_main(list(), Some("0.7.6")).unwrap();
         assert!(update.update_available);
         assert_eq!((update.current_version.as_str(), update.latest_version.as_str()), ("0.7.6", "0.7.10"));
         assert!(!pick_main(list(), Some("0.7.10")).unwrap().update_available);
         assert!(pick_main(Vec::new(), None).is_none());
+        // The other build comes along with the installed one's check, or not at all.
+        let own = || info(Source::GitHub, fixture(Source::GitHub, "v0.7.6-slim.1"), None).unwrap();
+        let both = with_other(own(), pick_main(list(), None));
+        assert!(!both.main && both.other.is_some_and(|o| o.main && o.latest_version == "0.7.10"));
+        assert!(with_other(own(), None).other.is_none());
         // Neither repository's releases pass as the other's.
         assert!(pick_main(vec![fixture(source, "v0.7.6-slim.1")], None).is_none());
         assert!(pick_main(vec![fixture(Source::GitHub, "v0.7.6")], None).is_none());
@@ -491,6 +502,9 @@ mod tests {
     #[test]
     #[ignore = "Live read-only request to both release hosts"]
     fn official_history_and_mirror_tags_are_usable() {
+        let both = check(Path::new("")).unwrap();
+        let other = both.other.unwrap();
+        println!("check: v{}, other v{} (newer: {})", both.latest_version, other.latest_version, other.update_available);
         let main = newest_main(None).unwrap();
         println!("main VODKA: v{} from {}", main.latest_version, main.asset_url.unwrap());
         for source in [Source::GitHub] {

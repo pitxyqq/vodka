@@ -1364,6 +1364,8 @@ export default {
   "Try main VODKA": "Wypróbuj główną VODKA",
   "Back to vodka-slim": "Wróć do vodka-slim",
   "Main VODKA v{0}": "Główna VODKA v{0}",
+  "Main VODKA v{0} is available": "Dostępna jest główna VODKA v{0}",
+  "vodka-slim v{0} is available": "Dostępna jest wersja vodka-slim v{0}",
   "Switch to main VODKA v{0}?": "Przełączyć na główną VODKA v{0}?",
   "Switch back to vodka-slim v{0}?": "Wrócić do vodka-slim v{0}?",
   "This installs the full game build from the main VODKA project. It does not have vodka-slim's fixes for 8 GB graphics cards.": "Instaluje pełną kompilację z głównego projektu VODKA. Nie zawiera ona poprawek vodka-slim dla kart graficznych 8 GB.",

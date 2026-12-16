@@ -1577,6 +1577,8 @@ export default {
   "Try main VODKA": "메인 VODKA 사용해 보기",
   "Back to vodka-slim": "vodka-slim으로 돌아가기",
   "Main VODKA v{0}": "메인 VODKA v{0}",
+  "Main VODKA v{0} is available": "메인 VODKA v{0} 버전 사용 가능",
+  "vodka-slim v{0} is available": "vodka-slim v{0} 버전 사용 가능",
   "Switch to main VODKA v{0}?": "메인 VODKA v{0}(으)로 전환할까요?",
   "Switch back to vodka-slim v{0}?": "vodka-slim v{0}(으)로 돌아갈까요?",
   "This installs the full game build from the main VODKA project. It does not have vodka-slim's fixes for 8 GB graphics cards.": "메인 VODKA 프로젝트의 전체 게임 빌드를 설치합니다. 8 GB 그래픽 카드를 위한 vodka-slim의 수정 사항은 포함되지 않습니다.",

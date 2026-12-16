@@ -35,7 +35,7 @@ You need Windows 10 or 11 and your own copy of the game.
 
 It needs no administrator rights and installs beside upstream VODKA, not over it. If upstream is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Updates come from this repository: the launcher offers each full release. If you installed a test build (a pre-release), it offers newer test builds too.
 
-**Try main VODKA** (from v0.7.6-slim.7 on), under the version number or in **Settings → Game & Paths**, installs upstream's latest full game build instead, and then follows upstream's updates. The vodka-slim launcher stays, so **Back to vodka-slim** in the same place undoes it. Settings, saves and the shader cache are kept. Main VODKA does not have this fork's fixes for 8 GB cards.
+**Try main VODKA** (from v0.7.6-slim.7 on), under the version number or in **Settings → Game & Paths**, installs upstream's latest full game build instead, and then follows upstream's updates. The vodka-slim launcher stays, so **Back to vodka-slim** in the same place undoes it. Settings, saves and the shader cache are kept. Main VODKA does not have this fork's fixes for 8 GB cards. From v0.7.6-slim.8 on, the update check looks at both, so the launcher tells you when the other one has a newer release.
 
 <details>
 <summary>Play without the launcher</summary>

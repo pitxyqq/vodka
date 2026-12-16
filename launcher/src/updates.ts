@@ -11,6 +11,7 @@ import { views } from './views'
 import { invoke } from '@tauri-apps/api/core'
 
 const laterKey = 'vodka.updateLater'
+const seenKey = 'vodka.otherBuildSeen'
 
 function dismissUpdate(): void {
   const version = state.updateInfo?.latestVersion
@@ -19,6 +20,20 @@ function dismissUpdate(): void {
   try { localStorage.setItem(laterKey, version) } catch { /* session only */ }
   drawUpdateUi()
   el('rail-update-btn')?.focus({ preventScroll: true })
+}
+
+// The other build's release, once it is newer than what is installed.
+function otherNews(): UpdateInfo | null {
+  const other = state.updateInfo?.other
+  return state.boot.platform?.updateMode !== 'manual' && other?.updateAvailable ? other : null
+}
+
+// The version button is highlighted for it until the menu that says so was open.
+function sawOtherBuild(): void {
+  const version = otherNews()?.latestVersion
+  if (!version || version === state.seenOther) return
+  state.seenOther = version
+  try { localStorage.setItem(seenKey, version) } catch { /* session only */ }
 }
 
 function updateBusy(): boolean {
@@ -42,6 +57,7 @@ function updateMenu(): string {
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
       <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
       <button type="button" data-action="previous-versions" id="menu-versions">${icons.revert}${tx('Other versions')}</button>
+      <p id="menu-other-news" hidden></p>
       <button type="button" data-action="switch-build" id="menu-switch">${icons.refresh}${tx(state.boot.mainVersion ? 'Back to vodka-slim' : 'Try main VODKA')}</button>
       <p role="status" id="update-result" hidden></p>`}
     </div>`
@@ -53,15 +69,17 @@ function drawUpdateUi(): void {
   const info = state.updateInfo
   const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
   const version = state.boot.mainVersion ?? state.boot.appVersion
+  const news = otherNews()
+  const newsText = news ? t(news.main ? 'Main VODKA v{0} is available' : 'vodka-slim v{0} is available', news.latestVersion) : ''
   const rail = el<HTMLButtonElement>('rail-update-btn')
   if (rail) {
     rail.disabled = state.updateInstalling
-    rail.classList.toggle('has-update', !!available)
+    rail.classList.toggle('has-update', !!available || (!!news && news.latestVersion !== state.seenOther))
     const label = state.updateInstalling ? t('Updating…') : state.updateChecking ? t('Checking…')
       : available ? t('Update v{0}', available.latestVersion) : t('Updates')
     rail.innerHTML = `<bdi dir="ltr" class="rail-update-ver">v${esc(version)}</bdi><span class="rail-update-label">${esc(label)}</span>
       ${available ? `<span class="compact-update">${icons.download}<bdi dir="ltr">v${esc(available.latestVersion)}</bdi></span>` : ''}`
-    rail.title = `${state.boot.mainVersion ? t('Main VODKA v{0}', version) : `VODKA v${version}`} · ${available ? t('Update v{0}', available.latestVersion) : label}`
+    rail.title = `${state.boot.mainVersion ? t('Main VODKA v{0}', version) : `VODKA v${version}`} · ${available ? t('Update v{0}', available.latestVersion) : label}${newsText && ` · ${newsText}`}`
     rail.setAttribute('aria-label', rail.title)
   }
   const review = el<HTMLButtonElement>('menu-update')
@@ -75,7 +93,16 @@ function drawUpdateUi(): void {
   const versions = el<HTMLButtonElement>('menu-versions')
   if (versions) versions.disabled = updateBusy()
   const other = el<HTMLButtonElement>('menu-switch')
-  if (other) other.disabled = updateBusy()
+  if (other) {
+    other.disabled = updateBusy()
+    const version = state.updateInfo?.other?.latestVersion
+    other.innerHTML = `${icons.refresh}${tx(state.boot.mainVersion ? 'Back to vodka-slim' : 'Try main VODKA')}${version ? ` <bdi dir="ltr">v${esc(version)}</bdi>` : ''}`
+  }
+  const newsLine = el('menu-other-news')
+  if (newsLine) {
+    newsLine.hidden = !news
+    newsLine.textContent = newsText
+  }
   const progress = el('update-progress')
   if (progress) {
     progress.hidden = !state.updateInstalling
@@ -147,6 +174,9 @@ async function checkForUpdates(manual: boolean): Promise<void> {
     state.updateInfo = info
     if (!state.dismissedVersion) {
       try { state.dismissedVersion = localStorage.getItem(laterKey) ?? '' } catch { /* session only */ }
+    }
+    if (!state.seenOther) {
+      try { state.seenOther = localStorage.getItem(seenKey) ?? '' } catch { /* session only */ }
     }
     if (manual) showCheckResult(info.updateAvailable
       ? t('VODKA {0} is available', info.latestVersion)
@@ -357,4 +387,4 @@ async function installUpdate(version?: string, build: 'same' | 'main' | 'slim' =
   }
 }
 
-export { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showSwitchBuild, showUpdate, updateLocksClose, updateMenu }
+export { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, sawOtherBuild, showPreviousVersions, showSwitchBuild, showUpdate, updateLocksClose, updateMenu }
