@@ -46,6 +46,9 @@ pub fn run(
     }
     let images = cfg.cache_subdir("images")?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // Blobs of earlier builds and drivers that nothing asks for any more go,
+    // in the background. Only the game run does this, not shader preparation.
+    larp_hle::modules::d3d12x::prune_unused_blobs();
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.

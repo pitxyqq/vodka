@@ -1354,6 +1354,21 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     blobs::use_pipeline_cache(dir);
 }
 
+/// Removes, in the background, the pipeline blobs no recent build lists and
+/// no run has read for `LARP_CACHE_MAX_AGE_DAYS` days (`larp_pipeline::age`).
+/// A warm start passes most blobs over without reading them, so their time
+/// alone would not show that they are in use: the names in the manifests of
+/// recent builds are kept whatever their age.
+///
+/// The translations (`shaders`) are left alone. Marking their use means a
+/// change to `shader_cache.rs`, which is itself part of every translation's
+/// key: that alone would translate every shader again.
+pub fn prune_unused_blobs() {
+    // The folder depends on the host, which is not made yet: ask for it when
+    // the removal starts.
+    larp_pipeline::prune_in_background(|| blobs::entries_dir().map(Into::into), manifest::names_in_use);
+}
+
 /// The title's watchdog heartbeat is at `at` (`larp_loader::watchdog_heartbeat`):
 /// while the title's threads wait for pipelines it is fed ([`make`]).
 pub fn feed_watchdog_at(at: usize) {

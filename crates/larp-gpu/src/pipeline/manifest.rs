@@ -200,6 +200,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Store entitlements, DirectStorage caching and decompression, and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
+    // How long unused pipeline blobs are kept (`super::prune_unused_blobs`).
+    "LARP_CACHE_MAX_AGE_DAYS",
     "LARP_DSTORAGE_PRIORITY",
     "LARP_DSTORAGE_WORKERS",
     "LARP_INFLATE",
@@ -652,6 +654,28 @@ fn trim_manifests(current: &Path) {
     }
 }
 
+/// The blob names of this run's manifest and of every other one in `dir` a
+/// run loaded or wrote since `cutoff`. `None` when one of them cannot be read
+/// whole: then nothing can be said to be unused.
+pub(super) fn names_in_use(dir: &Path, cutoff: std::time::SystemTime) -> Option<std::collections::HashSet<[u8; 16]>> {
+    let mut names = std::collections::HashSet::new();
+    if let Some(loaded) = MANIFEST.get() {
+        names.extend(state(loaded).entries.values().copied());
+    }
+    for file in std::fs::read_dir(dir).ok()? {
+        let file = file.ok()?;
+        let name = file.file_name();
+        let Some(hex) = name.to_str().and_then(|n| n.strip_prefix(FILE_PREFIX)?.strip_suffix(".bin")) else { continue };
+        let Ok(identity) = blake3::Hash::from_hex(hex) else { continue };
+        if file.metadata().ok()?.modified().ok()? < cutoff {
+            continue;
+        }
+        let entries = decode(&std::fs::read(file.path()).ok()?, identity.as_bytes())?;
+        names.extend(entries.into_values());
+    }
+    Some(names)
+}
+
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
 fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
@@ -1002,6 +1026,7 @@ mod tests {
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
+            "LARP_CACHE_MAX_AGE_DAYS",
             "LARP_DSTORAGE_WORKERS",
             "LARP_INFLATE",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",

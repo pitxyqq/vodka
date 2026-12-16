@@ -188,6 +188,8 @@ $env:LARP_FRAME_RATE = '60'
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
 
+Saved pipelines that no recent version lists and no run has read for 14 days are removed from the cache in the background, ten minutes after the game starts. Otherwise each update that changes a shader, and each driver update, leaves files behind that nothing uses again. vodka-slim first records what is in use for 14 days and removes nothing until then. Set `LARP_CACHE_MAX_AGE_DAYS` to another number of days, or to `0` to keep everything. Saves, settings, translated shaders and the pipeline lists are never removed.
+
 ### DLSS 5 Neural Rendering
 
 Neural Rendering is experimental and off by default. It requires native Windows, an active upscaler and a current NVIDIA driver. Use **Get Runtimes** to install the model. GeForce RTX 50 and recognized RTX PRO Blackwell workstation and laptop GPUs require a signed NVIDIA model and confirmation from NGX. GeForce RTX 20/30/40 and recognized RTX A-series and RTX Ada workstation and laptop GPUs prefer the signed model and can use the SHA-256-verified openNR fallback with driver 610.88 or newer. A model number alone, such as RTX 5000, does not identify the architecture.
