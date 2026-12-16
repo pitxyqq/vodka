@@ -1023,7 +1023,7 @@ fn wait_for_room(len: u64) {
     g.get_or_insert_with(State::default).pending.reserve(len);
 }
 
-fn release_room(mut g: std::sync::MutexGuard<'_, Option<State>>, len: u64) {
+fn release_room(mut g: impl std::ops::DerefMut<Target = Option<State>>, len: u64) {
     if let Some(s) = g.as_mut() {
         s.pending.cancel(len);
     }

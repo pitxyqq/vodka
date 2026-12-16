@@ -1734,7 +1734,7 @@ mod tests {
         let mut data = header(b"later").to_vec();
         data.extend_from_slice(b"later");
         std::fs::write(&path, &data)?;
-        assert!(matches!(read(external), Found::Blob(blob) if &*blob == b"later"));
+        assert!(matches!(read(external), Found::Blob(blob) if blob.payload() == b"later"));
         data[HEADER] ^= 1;
         std::fs::write(&path, &data)?;
         assert!(matches!(read(external), Found::Damaged));
@@ -1763,7 +1763,7 @@ mod tests {
             assert!(valid_payload(name));
             let (skip, passed) = unless_on_disk(true, || pass_over_if_on_disk("compute", name));
             assert!(!skip && !passed);
-            assert!(matches!(read(name), Found::Blob(blob) if &*blob == expected));
+            assert!(matches!(read(name), Found::Blob(blob) if blob.payload() == expected));
             if name == last {
                 // A stale index entry or a file with the right length is not enough.
                 let mut damaged = bytes;

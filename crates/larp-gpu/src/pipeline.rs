@@ -1562,6 +1562,7 @@ pub fn prepare_hardware_compute_pipeline(
         stage: "compute",
         hash: hash.to_owned(),
         cull: crate::cullfirst::on() && crate::cullfirst::of_container("compute", &container),
+        shadow: crate::cullfirst::shadow_container(&container),
         container,
         builder_spilled: OnceLock::from(spilled),
         compile_started: Default::default(),
