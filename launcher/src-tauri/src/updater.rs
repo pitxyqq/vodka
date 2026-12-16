@@ -319,7 +319,7 @@ pub fn check() -> Result<UpdateInfo> {
 }
 
 fn check_source(source: Source) -> Result<UpdateInfo> {
-    history::release(source, None)
+    history::newest(source)
 }
 
 fn emit_progress(app: &AppHandle, stage: &str, message: impl Into<String>, bytes: u64, total: Option<u64>) {
@@ -782,7 +782,7 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         // GitHub answered the check but the download failed: take the same
         // version from the mirror, verified against the mirror's checksums.
         Err(github) if USE_MIRROR && info.source == Source::GitHub.name() => {
-            let mirror = history::release(Source::Mirror, Some(&format!("v{}", info.latest_version))).map_err(|e| {
+            let mirror = history::release(Source::Mirror, &format!("v{}", info.latest_version)).map_err(|e| {
                 anyhow!("Download from GitHub failed ({github:#}); the mirror could not be reached either ({e:#})")
             })?;
             ensure!(

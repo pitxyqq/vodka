@@ -65,9 +65,15 @@ fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
 }
 
 fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
+    ensure!(!release.prerelease, "Expected a stable release");
+    any_info(source, release, requested)
+}
+
+/// [`info`] for a full release or a test build (a GitHub pre-release).
+fn any_info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
-        !release.draft && !release.prerelease && stable(tag).is_some(),
+        !release.draft && stable(tag).is_some(),
         "Expected a stable release"
     );
     if let Some(expected) = requested {
@@ -122,24 +128,42 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
     })
 }
 
-pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
-    let suffix = match tag {
-        Some(tag) => {
-            ensure!(stable(tag).is_some(), "Invalid release tag");
-            format!("/tags/{tag}")
-        }
-        None => "/latest".to_owned(),
+pub(super) fn release(source: Source, tag: &str) -> Result<UpdateInfo> {
+    ensure!(stable(tag).is_some(), "Invalid release tag");
+    info(source, fetch(source, &format!("/tags/{tag}"))?, Some(tag))
+}
+
+/// The release to offer as an update.
+pub(super) fn newest(source: Source) -> Result<UpdateInfo> {
+    pick(source, fetch(source, list_suffix(source))?, CURRENT_VERSION)
+        .context("No release with a download was found")
+}
+
+/// The newest full release. An installed version newer than that is a test
+/// build: it is offered newer test builds too, until a full release catches up.
+/// Releases without the ZIP and its checksum are passed over.
+fn pick(source: Source, releases: Vec<GitHubRelease>, current: &str) -> Option<UpdateInfo> {
+    let (tests, full): (Vec<_>, Vec<_>) = releases.into_iter().partition(|r| r.prerelease);
+    let best = |releases: Vec<GitHubRelease>| {
+        releases
+            .into_iter()
+            .filter_map(|r| any_info(source, r, None).ok())
+            .max_by_key(|i| parse_semver(&i.latest_version))
     };
-    info(source, fetch(source, &suffix)?, tag)
+    let full = best(full);
+    if full.as_ref().is_some_and(|i| !is_newer(&i.latest_version, current)) {
+        return full;
+    }
+    best(tests).into_iter().chain(full).max_by_key(|i| parse_semver(&i.latest_version))
 }
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
-    release(Source::GitHub, Some(tag)).or_else(|github| {
+    release(Source::GitHub, tag).or_else(|github| {
         if !USE_MIRROR {
             return Err(github).with_context(|| format!("Could not verify {tag}"));
         }
-        release(Source::Mirror, Some(tag)).map_err(|mirror| {
+        release(Source::Mirror, tag).map_err(|mirror| {
             anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
         })
     })
@@ -157,12 +181,15 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
     versions.into_values().rev().collect()
 }
 
-fn list(source: Source) -> Result<Vec<UpdateInfo>> {
-    let suffix = match source {
+fn list_suffix(source: Source) -> &'static str {
+    match source {
         Source::GitHub => "?per_page=100",
         Source::Mirror => "?limit=100",
-    };
-    Ok(eligible(source, fetch(source, suffix)?))
+    }
+}
+
+fn list(source: Source) -> Result<Vec<UpdateInfo>> {
+    Ok(eligible(source, fetch(source, list_suffix(source))?))
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
@@ -292,6 +319,40 @@ mod tests {
     }
 
     #[test]
+    fn test_builds_are_offered_only_to_someone_already_on_one() {
+        let source = Source::GitHub;
+        let releases = || {
+            let mut list: Vec<_> = ["v0.7.6-slim.4", "v0.7.6-slim.3", "v0.7.6-slim.2", "v0.7.6-slim.1"]
+                .map(|tag| fixture(source, tag))
+                .into();
+            list[0].prerelease = true;
+            list[1].prerelease = true;
+            list
+        };
+        let offered = |releases, current| pick(source, releases, current).map(|i| i.latest_version);
+        // On a full release, or one older than the newest: full releases only.
+        assert_eq!(offered(releases(), "0.7.6-slim.1").as_deref(), Some("0.7.6-slim.2"));
+        assert_eq!(offered(releases(), "0.7.6-slim.2").as_deref(), Some("0.7.6-slim.2"));
+        // On a test build: the newest of both, then the full release that follows it.
+        assert_eq!(offered(releases(), "0.7.6-slim.3").as_deref(), Some("0.7.6-slim.4"));
+        assert_eq!(offered(releases(), "0.7.6-slim.4").as_deref(), Some("0.7.6-slim.4"));
+        let mut caught_up = releases();
+        caught_up.push(fixture(source, "v0.7.6-slim.5"));
+        assert_eq!(offered(caught_up, "0.7.6-slim.4").as_deref(), Some("0.7.6-slim.5"));
+        // slim.1 and slim.2 without a ZIP, as slim.1 was published: no error for a tester.
+        let mut no_zip = releases();
+        no_zip[2].assets.remove(0);
+        no_zip[3].assets.remove(0);
+        assert_eq!(offered(no_zip, "0.7.6-slim.3").as_deref(), Some("0.7.6-slim.4"));
+        let mut draft = releases();
+        draft[0].draft = true;
+        assert_eq!(offered(draft, "0.7.6-slim.3").as_deref(), Some("0.7.6-slim.3"));
+        assert_eq!(offered(Vec::new(), "0.7.6-slim.3"), None);
+        // Going back to an older version still lists full releases only.
+        assert!(info(source, releases().remove(0), None).is_err());
+    }
+
+    #[test]
     fn updates_only_ever_come_from_this_fork() {
         assert!(!USE_MIRROR);
         assert_eq!(Source::GitHub.api(), format!("https://api.github.com/repos/{REPO}/releases"));
@@ -380,10 +441,12 @@ mod tests {
     #[ignore = "Live read-only request to both release hosts"]
     fn official_history_and_mirror_tags_are_usable() {
         for source in [Source::GitHub] {
+            let offered = newest(source).unwrap();
+            println!("{source:?}: v{} would be offered {}", CURRENT_VERSION, offered.latest_version);
             let history = list(source).unwrap();
             let first = history.first().expect("no eligible versions");
             let tag = format!("v{}", first.latest_version);
-            let exact = release(source, Some(&tag)).unwrap();
+            let exact = release(source, &tag).unwrap();
             assert_eq!(first.asset_url, exact.asset_url);
             assert_eq!(first.checksums_url, exact.checksums_url);
             assert_eq!(first.asset_size, exact.asset_size);

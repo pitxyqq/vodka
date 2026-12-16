@@ -5,6 +5,7 @@ rem Plays vodka-slim without the launcher. Keep this file beside vodka.exe.
 rem
 rem   play-without-launcher.cmd           play
 rem   play-without-launcher.cmd folder    choose the game folder again
+rem   play-without-launcher.cmd update    open the download page for a newer version
 rem
 rem If the vodka-slim launcher has been set up, this uses its game, save, cache,
 rem key binding and mod folders, so you can switch between the two.
@@ -19,6 +20,7 @@ set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 set "SAVED=%DIR%\game-folder.txt"
 set "CONFIG=%APPDATA%\app.pitxyqq.vodka-slim\launcher-config.json"
 
+if /I "%~1"=="update" goto :update
 if not exist "%DIR%\vodka.exe" (
     echo vodka.exe is not beside this file. Extract the whole ZIP to one folder.
     goto :fail
@@ -83,6 +85,16 @@ cd /d "%DIR%"
 if not errorlevel 1 exit /b 0
 echo.
 echo The game ended with an error. To report it: https://github.com/pitxyqq/vodka-slim/issues
+
+goto :fail
+
+:update
+echo Opening the download page. Close the game, download vodka-win64.zip and extract
+echo all of it over this folder:
+echo "%DIR%"
+start "" "https://github.com/pitxyqq/vodka-slim/releases"
+pause
+exit /b 0
 
 :fail
 echo.

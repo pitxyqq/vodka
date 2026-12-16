@@ -12,6 +12,8 @@ On first start, choose your game folder and install the recommended files under 
 ## What's new
 
 - `play-without-launcher.cmd` starts the game without the launcher. It shares the launcher's saves and game folder.
+- The launcher's update check no longer fails when the newest full release has no ZIP. If you run a test build, it offers newer test builds too.
+- Mods that add a `dxgi.dll` beside `vodka.exe`, such as Menyoo and ReShade, no longer load into the launcher itself.
 - Empty video memory is released when the card gets near its limit, not only once it is past it.
 - Geometry no longer keeps mostly empty 64 MB blocks of video memory alive.
 - Middle-distance textures keep their detail longer. Far textures are reduced first.

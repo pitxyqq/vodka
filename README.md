@@ -33,14 +33,14 @@ You need Windows 10 or 11 and your own copy of the game.
 2. Start vodka-slim and choose your game folder.
 3. Install the recommended files under **Runtimes**, then play.
 
-It needs no administrator rights and installs beside upstream VODKA, not over it. If upstream is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Updates come from this repository.
+It needs no administrator rights and installs beside upstream VODKA, not over it. If upstream is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Updates come from this repository: the launcher offers each full release. If you installed a test build (a pre-release), it offers newer test builds too.
 
 <details>
 <summary>Play without the launcher</summary>
 
 `play-without-launcher.cmd` is included beside `vodka.exe` from v0.7.6-slim.3 on. Extract `vodka-win64.zip` to a new folder and run it: the first time, it offers to download the runtimes and asks for your game folder. After that it starts the game. Press F10 in the game for graphics options.
 
-You can switch between it and the launcher. If the launcher is set up, the `.cmd` uses the same game, save, cache, key binding and mod folders. Other launcher options, such as resolution and **Run as larp.exe**, apply only in the launcher. To update without the launcher, extract the new ZIP over the old folder. To choose another game folder, run `play-without-launcher.cmd folder`.
+You can switch between it and the launcher. If the launcher is set up, the `.cmd` uses the same game, save, cache, key binding and mod folders. Other launcher options, such as resolution and **Run as larp.exe**, apply only in the launcher. To update, run `play-without-launcher.cmd update`: it opens the download page, and you extract the new ZIP over the old folder. To choose another game folder, run `play-without-launcher.cmd folder`.
 
 </details>
 
