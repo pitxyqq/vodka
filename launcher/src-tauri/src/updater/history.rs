@@ -7,7 +7,14 @@ const FIRST_PAIRED_BUILD: &str = "0.4.15";
 
 fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
-    (tag == format!("v{}.{}.{}", version.major, version.minor, version.patch)).then_some(version)
+    let core = format!("v{}.{}.{}", version.major, version.minor, version.patch);
+    (tag == core || slim_number(&version.pre).is_some_and(|n| tag == format!("{core}-slim.{n}"))).then_some(version)
+}
+
+/// vodka-slim releases are `vX.Y.Z-slim.N`: upstream's version and this
+/// fork's own count. Other pre-releases (`-beta.1`, `-rc.2`) are not offered.
+fn slim_number(pre: &str) -> Option<u32> {
+    pre.strip_prefix("slim.")?.parse().ok()
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
@@ -129,6 +136,9 @@ pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
     release(Source::GitHub, Some(tag)).or_else(|github| {
+        if !USE_MIRROR {
+            return Err(github).with_context(|| format!("Could not verify {tag}"));
+        }
         release(Source::Mirror, Some(tag)).map_err(|mirror| {
             anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
         })
@@ -157,6 +167,9 @@ fn list(source: Source) -> Result<Vec<UpdateInfo>> {
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
     list(Source::GitHub).or_else(|github| {
+        if !USE_MIRROR {
+            return Err(github).context("Could not list releases");
+        }
         list(Source::Mirror).map_err(|mirror| {
             anyhow!("Could not list releases. GitHub: {github:#}. Mirror: {mirror:#}")
         })
@@ -265,6 +278,31 @@ mod tests {
     }
 
     #[test]
+    fn slim_releases_are_stable_and_ordered_between_upstream_versions() {
+        for tag in ["v0.5.0-slim.1", "v0.5.0-slim.12"] {
+            assert!(stable(tag).is_some(), "{tag}");
+            assert!(info(Source::GitHub, fixture(Source::GitHub, tag), Some(tag)).is_ok(), "{tag}");
+        }
+        for tag in ["v0.5.0-slim", "v0.5.0-slim.", "v0.5.0-slim.01", "v0.5.0-slim.1.2", "v0.5.0-slim.x", "v0.5.0-rc.1"] {
+            assert!(stable(tag).is_none(), "{tag}");
+        }
+        assert!(is_newer("0.7.6-slim.2", "0.7.6-slim.10"));
+        assert!(is_newer("0.7.6-slim.9", "0.7.7-slim.1"));
+        assert!(!is_newer("0.7.6-slim.2", "0.7.6-slim.2"));
+    }
+
+    #[test]
+    fn updates_only_ever_come_from_this_fork() {
+        assert!(!USE_MIRROR);
+        assert_eq!(Source::GitHub.api(), format!("https://api.github.com/repos/{REPO}/releases"));
+        assert_eq!(Source::GitHub.page(), "https://github.com/pitxyqq/vodka-slim/releases");
+        // An upstream release under the same tag is refused.
+        let mut upstream = fixture(Source::GitHub, "v0.5.0");
+        upstream.html_url = "https://github.com/skuza-oss/vodka/releases/tag/v0.5.0".into();
+        assert!(info(Source::GitHub, upstream, None).is_err());
+    }
+
+    #[test]
     fn history_excludes_incomplete_drafts_and_duplicates_and_sorts_numerically() {
         let source = Source::GitHub;
         let mut input: Vec<_> = [
@@ -324,7 +362,7 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "html_url":"https://github.com/pitxyqq/vodka-slim/releases/tag/v0.5.0"
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;
@@ -341,7 +379,7 @@ mod tests {
     #[test]
     #[ignore = "Live read-only request to both release hosts"]
     fn official_history_and_mirror_tags_are_usable() {
-        for source in [Source::GitHub, Source::Mirror] {
+        for source in [Source::GitHub] {
             let history = list(source).unwrap();
             let first = history.first().expect("no eligible versions");
             let tag = format!("v{}", first.latest_version);

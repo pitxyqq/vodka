@@ -245,14 +245,20 @@ impl Config {
     }
 
     pub fn load(base: &Path) -> Result<Self> {
-        match Self::read_saved(base)? {
+        let saved = Self::read_saved(base)?;
+        #[cfg(windows)]
+        let adopted = if saved.is_none() { from_upstream(base) } else { None };
+        #[cfg(not(windows))]
+        let adopted: Option<Self> = None;
+        let first = adopted.is_some();
+        match saved.or(adopted) {
             Some(mut config) => {
                 #[cfg(target_os = "linux")]
                 crate::platform::Environment::capture().populate(&mut config)?;
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
-                let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
+                let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref()) || first;
                 let workers = config.launch.subrender_workers;
                 if workers != 0 && !(5..=8).contains(&workers) {
                     config.launch.subrender_workers = workers.clamp(5, 8);
@@ -532,6 +538,21 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The first start beside an upstream VODKA: its saved settings, so the game
+/// folder, saves and shader cache stay where they are. Not its core or shader
+/// folder, which are upstream's build: the launcher takes the ones beside it.
+/// A portable folder keeps to itself.
+#[cfg(windows)]
+fn from_upstream(base: &Path) -> Option<Config> {
+    if base.file_name()? != "app.pitxyqq.vodka-slim" {
+        return None;
+    }
+    let mut config = Config::read_saved(&base.with_file_name("app.skuza.vodka")).ok()??;
+    config.paths.larp_exe = PathBuf::new();
+    config.paths.shader_replace = PathBuf::new();
+    Some(config)
+}
+
 #[cfg(any(windows,test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     let is_legacy_name = paths
@@ -563,6 +584,35 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn first_start_keeps_upstream_saves_but_never_its_core() {
+        let temp = tempfile::tempdir().unwrap();
+        let (slim, upstream) = (temp.path().join("app.pitxyqq.vodka-slim"), temp.path().join("app.skuza.vodka"));
+        assert!(from_upstream(&slim).is_none());
+        fs::create_dir(&upstream).unwrap();
+        let core = temp.path().join("upstream").join("vodka.exe");
+        fs::create_dir(core.parent().unwrap()).unwrap();
+        fs::write(&core, "").unwrap();
+        let mut theirs = Config::default();
+        theirs.paths.larp_exe = core.clone();
+        theirs.paths.shader_replace = core.parent().unwrap().to_owned();
+        theirs.paths.data_dir = upstream.join("data");
+        theirs.paths.cache_dir = upstream.join("cache");
+        let bytes = serde_json::to_vec(&theirs).unwrap();
+        fs::write(upstream.join("launcher-config.json"), &bytes).unwrap();
+
+        let ours = Config::load(&slim).unwrap();
+        assert_eq!(ours.paths.data_dir, theirs.paths.data_dir);
+        assert_eq!(ours.paths.cache_dir, theirs.paths.cache_dir);
+        assert_ne!(ours.paths.larp_exe, core);
+        assert!(ours.paths.shader_replace.as_os_str().is_empty());
+        // Upstream's own settings are only read.
+        assert_eq!(fs::read(upstream.join("launcher-config.json")).unwrap(), bytes);
+        // A portable folder does not look for them.
+        assert!(from_upstream(&temp.path().join("portable")).is_none());
+    }
 
     #[test]
     fn runner_check_uses_both_selected_and_resolved_names() {

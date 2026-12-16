@@ -1,9 +1,10 @@
-; VODKA per-user Windows installer (NSIS 3.x / MUI2)
+; vodka-slim per-user Windows installer (NSIS 3.x / MUI2)
 ; Built by scripts\build-release.ps1 with:
-;   /DVERSION=x.y.z /DPAYLOAD=<staged-vodka-win64-dir> /DICON=<icon.ico> /DOUTFILE=<VODKA-Setup.exe>
+;   /DVERSION=x.y.z /DPAYLOAD=<staged-vodka-win64-dir> /DICON=<icon.ico> /DOUTFILE=<vodka-slim-setup.exe>
 ;
-; Installs into %LOCALAPPDATA%\VODKA (no admin / UAC required) so VODKA's
-; built-in self-updater can update vodka-launcher.exe and vodka.exe in place.
+; Installs into %LOCALAPPDATA%\vodka-slim, beside an upstream VODKA rather than
+; over it. No admin / UAC is required, so the built-in self-updater can update
+; vodka-launcher.exe and vodka.exe in place.
 
 Unicode True
 
@@ -22,8 +23,8 @@ Unicode True
   !error "OUTFILE must be defined (/DOUTFILE=path)"
 !endif
 
-!define APP_NAME "VODKA"
-!define PUBLISHER "skuza-oss"
+!define APP_NAME "vodka-slim"
+!define PUBLISHER "pitxyqq (unofficial VODKA fork)"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
 !define APP_KEY "Software\${APP_NAME}"
 
