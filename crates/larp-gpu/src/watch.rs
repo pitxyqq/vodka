@@ -2810,6 +2810,9 @@ struct OwnSlot {
     at: AtomicUsize,
     end: AtomicUsize,
     taken: AtomicBool,
+    /// Its thread ended during a read (a [`Reading`] dropped later by one
+    /// of the thread's own destructors): the read frees the slot.
+    orphan: AtomicBool,
 }
 
 static OWN: [OwnSlot; OWN_SLOTS] = [const {
@@ -2817,21 +2820,33 @@ static OWN: [OwnSlot; OWN_SLOTS] = [const {
         at: AtomicUsize::new(0),
         end: AtomicUsize::new(0),
         taken: AtomicBool::new(false),
+        orphan: AtomicBool::new(false),
     }
 }; OWN_SLOTS];
 
 /// Changes of the mapping registered in [`SPANS`], waiting or under way.
 static CHANGES_LIVE: AtomicUsize = AtomicUsize::new(0);
 
-/// This thread's slot in [`OWN`], freed when the thread ends.
+/// This thread's slot in [`OWN`], freed when the thread ends, or, if a
+/// read in it is still live then, when that read ends ([`Held`]).
 struct SlotOwner(Option<&'static OwnSlot>);
 
 impl Drop for SlotOwner {
     fn drop(&mut self) {
         if let Some(slot) = self.0 {
-            slot.end.store(0, Ordering::SeqCst);
-            slot.taken.store(false, Ordering::Release);
+            free_or_orphan(slot);
         }
+    }
+}
+
+/// At the end of the slot's thread: frees it, unless a read in it is live,
+/// which then frees it when it ends. Only its own thread drops a read in
+/// a slot ([`Reading`] is not `Send`), so the two never race.
+fn free_or_orphan(slot: &OwnSlot) {
+    if slot.end.load(Ordering::SeqCst) != 0 {
+        slot.orphan.store(true, Ordering::Relaxed);
+    } else {
+        slot.taken.store(false, Ordering::Release);
     }
 }
 
@@ -3146,7 +3161,9 @@ pub fn title_memory_remapping(at: usize, len: usize) -> Remapping {
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] Held);
+/// Not `Send`: a read in a thread's slot ends on that thread, so that the
+/// thread's end cannot free the slot under it.
+pub struct Reading(#[allow(dead_code)] Held, std::marker::PhantomData<*const ()>);
 
 /// In the spans' list, or in the reading thread's own slot ([`read_own`]).
 enum Held {
@@ -3158,6 +3175,9 @@ impl Drop for Held {
     fn drop(&mut self) {
         if let Held::Own(slot) = self {
             end_own(slot);
+            if slot.orphan.swap(false, Ordering::Relaxed) {
+                slot.taken.store(false, Ordering::Release);
+            }
         }
     }
 }
@@ -3169,13 +3189,13 @@ impl Drop for Held {
 pub fn title_memory_reading(at: usize, len: usize) -> Reading {
     let end = at.saturating_add(len);
     if let Some(slot) = read_own(at, end) {
-        return Reading(Held::Own(slot));
+        return Reading(Held::Own(slot), std::marker::PhantomData);
     }
     let mut s = spans();
     while s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         s = spans_wait(s, crate::stall::Doing::ReadingWait, at);
     }
-    Reading(Held::Listed(s.read(at, end)))
+    Reading(Held::Listed(s.read(at, end)), std::marker::PhantomData)
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
@@ -3184,7 +3204,7 @@ pub fn title_memory_reading(at: usize, len: usize) -> Reading {
 pub fn title_memory_reading_now(at: usize, len: usize) -> Option<Reading> {
     let end = at.saturating_add(len);
     if let Some(slot) = read_own(at, end) {
-        return Some(Reading(Held::Own(slot)));
+        return Some(Reading(Held::Own(slot), std::marker::PhantomData));
     }
     read_listed_now(at, end)
 }
@@ -3195,7 +3215,7 @@ fn read_listed_now(at: usize, end: usize) -> Option<Reading> {
     if s.changes.iter().any(|c| meet(c.1, c.2, at, end)) {
         return None;
     }
-    Some(Reading(Held::Listed(s.read(at, end))))
+    Some(Reading(Held::Listed(s.read(at, end)), std::marker::PhantomData))
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -4531,6 +4551,35 @@ mod own_read_tests {
     // Addresses far from any other test's (nothing is read at them: the
     // spans only compare numbers).
     const BASE: usize = 0x7a5a_0000_0000;
+
+    // A read in a slot ends on the thread that began it: `Reading` must not
+    // be `Send` (this is ambiguous, and fails to build, if it is).
+    const _: fn() = || {
+        trait AmbiguousIfSend<A> {
+            fn some_item() {}
+        }
+        impl<T: ?Sized> AmbiguousIfSend<()> for T {}
+        impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
+        let _ = <Reading as AmbiguousIfSend<_>>::some_item;
+    };
+
+    #[test]
+    fn a_slot_outlives_its_thread_while_a_read_in_it_is_live() {
+        // As when a thread's own destructor holds a read past the one that
+        // frees its slot.
+        let at = BASE + 0x300_0000;
+        let slot = take_own_slot().expect("a free slot");
+        slot.at.store(at, SeqCst);
+        slot.end.store(at + 64, SeqCst);
+        let held = Held::Own(slot);
+        free_or_orphan(slot);
+        assert!(slot.taken.load(SeqCst), "the slot was freed under a live read");
+        assert!(own_reads_meet(at, at + 8), "a change would not see the read");
+        drop(held);
+        assert!(!own_reads_meet(at, at + 8));
+        assert!(!slot.taken.load(SeqCst), "the read did not free its orphaned slot");
+        assert!(!slot.orphan.load(SeqCst));
+    }
 
     #[test]
     fn a_read_in_its_own_slot_holds_off_a_change_over_its_bytes() {
