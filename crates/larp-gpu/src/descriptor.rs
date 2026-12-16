@@ -1320,12 +1320,13 @@ fn write_words_in_table(handle: u64, i: u32, generation: u32, carried: Option<[u
 /// slots apart do not share a count (slots in a row lie in stripes in a
 /// row).
 ///
-/// The counts are packed: sixteen stripes share a 128-byte line, so the
-/// slots of a table in a row count in one or two lines. A draw reads a
-/// table's records in a row on a recording thread; with a line per stripe
-/// the 512 KiB of stripes did not stay in the core's cache and every
-/// record cost a second miss. Writers of slots side by side now share a
-/// line (not a count), which only moves the line between cores.
+/// The counts are packed: eight stripes share a 64-byte cache line (the
+/// array is aligned to 128 bytes as a whole), so the slots of a table in a
+/// row count in a few lines. A draw reads a table's records in a row on a
+/// recording thread; with 128 bytes per stripe the 512 KiB of stripes did
+/// not stay in the core's cache and every record cost a second miss.
+/// Writers of slots side by side now share a cache line (not a count),
+/// which only moves the line between cores.
 ///
 /// The title's own stores into records are not counted: the pool's push
 /// of a freed slot (`crate::slotfree`) stores one word, the free list's
@@ -2411,17 +2412,19 @@ mod stripe_line_tests {
         (0..slots).map(|_| Slot(std::array::from_fn(|i| AtomicU32::new(if i == 0 { VIEW_TAG } else { 0 })))).collect()
     }
 
+    /// The 64-byte cache line of the count of the record at `handle`.
     fn line_of(handle: u64) -> usize {
-        std::ptr::from_ref(stripe(handle)) as usize / 128
+        std::ptr::from_ref(stripe(handle)) as usize / 64
     }
 
     #[test]
     fn a_table_of_records_in_a_row_reads_its_counts_from_few_lines() {
         // A table a shader binds is slots in a row; a draw reads them in a
-        // row. Their counts lie in a few lines of memory, not one each.
+        // row. Their counts lie in a few cache lines, not one each.
         let base = 0x7a5a_0001_0000u64;
         let lines: std::collections::HashSet<usize> = (0..32).map(|k| line_of(base + 32 * k)).collect();
-        assert!(lines.len() <= 3, "32 slots in a row count in {} lines", lines.len());
+        // 32 counts of 8 bytes: 4 lines (5 if they do not start a line).
+        assert!(lines.len() <= 5, "32 slots in a row count in {} lines", lines.len());
         // Every slot still has a count of its own within its line.
         let counts: std::collections::HashSet<usize> =
             (0..32).map(|k| std::ptr::from_ref(stripe(base + 32 * k)) as usize).collect();
