@@ -1,30 +1,58 @@
-# VODKA
+# vodka-slim
 
-**[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
+**[VODKA](https://github.com/skuza-oss/vodka) tuned for 8 GB graphics cards: lower VRAM use, and detail kept where you look.**
 
-VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
+[Install](#install) · [What's different](#whats-different) · [Report a result or a bug](https://github.com/pitxyqq/vodka-slim/issues/new/choose) · [Upstream VODKA](https://github.com/skuza-oss/vodka)
 
-## vodka-slim — built for low-spec systems first
+VODKA runs an Xbox Series title on a PC, and its memory budgets suit larger cards. On 8 GB it can run past what Windows allows, and then come hitches, blurry textures or a crash. vodka-slim keeps VRAM use lower and gives up distant detail before anything close to you.
 
-**This fork ([pitxyqq/vodka-slim](https://github.com/pitxyqq/vodka-slim)) starts from the latest upstream release and adds a curated, test-checked set of open upstream pull requests on top. It is built mainly for low-spec systems — 8 GB-class NVIDIA cards first.** It does not replace upstream: fixes that prove out here are also proposed back upstream (see [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822)). Everything below this section is upstream VODKA's own documentation and applies unchanged.
+It is an unofficial fork of VODKA by **skuza**, kept in step with upstream releases. You need your own copy of the game: no game files are included.
 
-### Focus: low-spec first
-This fork exists for cards where upstream's console-sized budgets simply do not fit. On an 8 GB card the stock build spends whole sessions past its DXGI budget, paging to system RAM until frame times collapse or the device is removed. The priority order here is deliberate:
-1. **Stay under the OS budget.** Every gated pool stops earlier, idle card copies demote to system RAM, and empty heaps are released instead of retained — a stable frame under budget beats a higher average that ends in a hitch spiral or a device removal.
-2. **Protect what is on screen.** Far and background textures give way before near ones: the card-only pressure cap and the kept-mip floor keep interiors, faces and nearby geometry sharp while distant detail steps down.
-3. **No silent visual regressions.** Anything this fork turns down by default (lighting splits on NVIDIA, category caps, placement caps) can be turned back on with a documented environment variable; defaults err toward a correct, stable image over a benchmark number.
+## Does it help?
 
-If you have a 16 GB+ card and want maximum settings headroom, upstream VODKA is the better default. This fork's trade-offs are tuned for the cards it was built and live-tested on (RTX 5060 8 GB, Series S profile), and larger cards get the same protections when run with a capped budget there too.
+| Test | Stock VODKA | With the VRAM changes |
+|---|---|---|
+| Peak VRAM, RTX 3060 Ti 8 GB | 6687 MB | **6280 MB** |
+| Least VRAM left before the limit | 493 MB | **820 MB** |
+| Median FPS | 21.4 | 21.5 |
 
-### Included on top of upstream v0.7.5
-- **VRAM budget enforcement on tight cards** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #547/#975): wider target margin, copy-placement cap with upscaler reserve, shadow demotion to system RAM under pressure, idle heap/copy trimming — the card stays under its DXGI budget instead of paging into a device removal.
-- **Interior texture quality** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #2807/#2669/#516): card-only streaming pressure is capped so near textures stay sharp, card-raised thinning unwinds even with a full pool, and a kept-mip floor stops reload thrash.
-- **Lighting-split colour striping fix** ([#2784](https://github.com/skuza-oss/vodka/pull/2784) sync-race root fix, plus the NVIDIA-scoped split defaults from #3040).
-- **Launcher “Run as larp.exe” alias for clip recorders** ([#1822](https://github.com/skuza-oss/vodka/pull/1822)): opt-in hard-link alias so Medal labels clips correctly; never deletes a foreign `larp.exe`, and mirrors the GPU preference and shader-heap profile to the alias path.
-- **Checked small fixes:** #2600 (texture-reader test), #2327 (zero-budget pressure samples), #2306 (F9 over-budget readout), #2770 (compaction allocations), #2886 (descriptor snapshot leak), #2329 (allocator leases), #2557 (launcher budget floor), #2311 (pending-copy heap-growth accounting), #2976 (pending pipeline records).
-- **Enhanced low-VRAM tier:** earlier target stop, tighter placement/categories, and faster copy/heap unloading in the over-budget zone.
+[Measured independently](https://github.com/skuza-oss/vodka/pull/3040#issuecomment-7749263045) on v0.7.5 with [#3040](https://github.com/skuza-oss/vodka/pull/3040), the VRAM part of this fork: same save and route, one run each. It saves memory rather than raising the frame rate.
 
-### Low-spec update on top of v0.7.6
+The current `main` adds more on top of v0.7.6. It passes the automated tests but has **not been measured in the game yet**. [Your numbers](https://github.com/pitxyqq/vodka-slim/issues/new/choose) are welcome, good or bad.
+
+**Is it for you?**
+- **Yes:** an NVIDIA RTX card with 8 GB. It is developed on an RTX 5060 8 GB with the Series S profile.
+- **Probably not:** 16 GB or more. Use [upstream VODKA](https://github.com/skuza-oss/vodka) instead.
+- **AMD:** the VRAM limits apply there too, but this fork has not been tested on AMD cards.
+
+## Install
+
+You need Windows 10 or 11, [Git](https://git-scm.com), [Rust](https://rustup.rs) and the Visual Studio C++ build tools, because the script builds from source.
+
+1. Download `install-vodka-slim.cmd` from the [latest release](https://github.com/pitxyqq/vodka-slim/releases/latest).
+2. Close the game and run the script. The build takes several minutes.
+3. Start the game from Americas Launcher or the Vodka launcher as usual.
+
+Run it again to update. It uses Americas Launcher's `sources\vodka` folder and **discards local source changes there**.
+
+<details>
+<summary>Build by hand</summary>
+
+Run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3`. The result is `target\release\vodka.exe`. Keep `shader-replace` beside it.
+
+</details>
+
+## What's different
+
+1. **VRAM stays closer to the limit Windows sets.** Memory pools stop growing earlier, idle copies move to system RAM and empty memory is released.
+2. **Nearby detail goes last.** Distant textures are reduced before faces, interiors and anything close.
+3. **Visual trade-offs can be undone.** Anything turned down by default has an environment variable to turn it back on.
+
+Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
+
+<details>
+<summary>Added on top of v0.7.6, with every pull request</summary>
+
 - **Empty video memory goes back sooner:** geometry tiles get their own 4 MiB heaps ([#2457](https://github.com/skuza-oss/vodka/pull/2457)), so one tile no longer keeps a whole 64 MiB heap alive. Idle buffer, geometry and texture heaps are released while the card is *near* its budget, not only once it is past it (texture heaps adapted from [#3277](https://github.com/skuza-oss/vodka/pull/3277)).
 - **Middle-distance textures come back first:** just past its target an 8 GB card now thins only the far texture bands. The middle band gives way in the half of the margin next to the budget.
 - **What is on screen is paged out last:** render targets and card buffers get a higher Windows residency priority than streamed textures; staging memory gets a lower one ([#3342](https://github.com/skuza-oss/vodka/pull/3342)). `LARP_RESIDENCY_PRIORITY=0` turns it off.
@@ -34,12 +62,35 @@ If you have a 16 GB+ card and want maximum settings headroom, upstream VODKA is 
 
 This update passes `cargo check` and the `larp-gpu` (1317), `larp-hle` (510) and `larp` (124) tests, except the three `v072_cache_compat` pins that already differed before it, with the same hashes: existing shader caches stay valid. It has not been measured in the game yet.
 
-### Tested (v0.7.5 base) `cargo check -p larp` clean; `larp-gpu` suite 1078 passed / 0 failed; `larp` bin suite 111 passed; launcher suite 293 passed. Live-tested on an RTX 5060 8 GB (driver 621.47, Series S profile): stock sessions ran 7.3–7.9 GB against a ~6.7 GB budget and ended in a device removal; this build's summaries stay under budget with hundreds of MB of headroom, pressure level ≤ 2 from the card alone, and no split striping.
+</details>
 
-### Build
-Run `install-vodka-slim.cmd` from this repo on Windows — it finds or clones this fork into Americas Launcher's source folder, updates it to the latest `main`, and builds it. Manual equivalent: `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3` (the same flags Americas Launcher uses); the result is `target\release\vodka.exe`. Keep `shader-replace` beside the executable.
+<details>
+<summary>Carried over from the v0.7.5 version</summary>
+
+- **VRAM budget enforcement on tight cards** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #547/#975): wider target margin, copy-placement cap with upscaler reserve, shadow demotion to system RAM under pressure, idle heap/copy trimming — the card stays under its DXGI budget instead of paging into a device removal.
+- **Interior texture quality** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #2807/#2669/#516): card-only streaming pressure is capped so near textures stay sharp, card-raised thinning unwinds even with a full pool, and a kept-mip floor stops reload thrash.
+- **Lighting-split colour striping fix** ([#2784](https://github.com/skuza-oss/vodka/pull/2784) sync-race root fix, plus the NVIDIA-scoped split defaults from #3040).
+- **Launcher “Run as larp.exe” alias for clip recorders** ([#1822](https://github.com/skuza-oss/vodka/pull/1822)): opt-in hard-link alias so Medal labels clips correctly; never deletes a foreign `larp.exe`, and mirrors the GPU preference and shader-heap profile to the alias path.
+- **Checked small fixes:** #2600 (texture-reader test), #2327 (zero-budget pressure samples), #2306 (F9 over-budget readout), #2770 (compaction allocations), #2886 (descriptor snapshot leak), #2329 (allocator leases), #2557 (launcher budget floor), #2311 (pending-copy heap-growth accounting), #2976 (pending pipeline records).
+- **Enhanced low-VRAM tier:** earlier target stop, tighter placement/categories, and faster copy/heap unloading in the over-budget zone.
+
+</details>
+
+## Feedback
+
+[Open an issue](https://github.com/pitxyqq/vodka-slim/issues/new/choose) with your card, settings and log. Please report problems with this fork here rather than to upstream. If it helps you, a star makes it easier for other 8 GB players to find.
 
 **This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
+
+---
+
+# Upstream VODKA documentation
+
+Everything below is VODKA's own documentation. Its downloads, such as `VODKA-Setup.exe`, are on the [upstream releases page](https://github.com/skuza-oss/vodka/releases) and do not include this fork's changes.
+
+**[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
+
+VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
 
 ## Community & support
 
