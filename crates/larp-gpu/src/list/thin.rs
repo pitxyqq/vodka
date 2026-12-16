@@ -1996,12 +1996,10 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
         let mut run_inline = |rec: Arc<Recording>| {
-            let start = (threshold != 0).then(std::time::Instant::now);
+            let start = std::time::Instant::now();
             rec.run_guarded();
-            if let Some(start) = start {
-                inline_us += start.elapsed().as_micros() as u64;
-                inline_lists += 1;
-            }
+            inline_us += start.elapsed().as_micros() as u64;
+            inline_lists += 1;
         };
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
@@ -2049,15 +2047,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
-                let start = (threshold != 0).then(std::time::Instant::now);
+                let start = std::time::Instant::now();
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
                 }
-                if let Some(start) = start {
-                    sleep_us += start.elapsed().as_micros() as u64;
-                    waits += 1;
-                }
+                sleep_us += start.elapsed().as_micros() as u64;
+                waits += 1;
             }
         }
     }
@@ -2087,6 +2083,12 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     out.truncate(written);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
+    if incomplete != 0 {
+        // Which of the two a long wait was says what to change: asleep, a
+        // translator was too slow or kept off a core; inline, none was free.
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_SLEEP, sleep_us);
+        crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline_us);
+    }
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
