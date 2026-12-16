@@ -11,16 +11,17 @@ On first start, choose your game folder and install the recommended files under 
 
 ## What's new
 
-- **Fewer stalls.** The threads that prepare each frame run above normal priority again, and texture uploads, memory release and the submitting thread wait on each other less.
-- **Shorter shader preparation.** Only what **Play** would ask for is prepared. Translated shaders from v0.7.6-slim.4 are kept.
-- **VRAM comes back down.** A texture pool raised for a busy scene shrinks again once the card is past its target.
-- **Image fixes.** Car windows no longer break into squares while the camera turns, the Focus view no longer shows coloured bands on 8 GB cards, and mirrors no longer get black patches with the lighting split on.
-- **Less disk use over time.** Saved pipelines that no recent version lists and no run has read for 14 days are removed in the background. Nothing is removed in the first 14 days, and `LARP_CACHE_MAX_AGE_DAYS=0` keeps everything.
-- **Clearer log.** Hitch lines now say what the game was waiting for.
+This update is about **long sessions that slow down**. In two sessions on an RTX 5060 8 GB, the game ran at about 29 fps while the card was under its memory budget, and at 19 to 23 fps once it was more than 200 MB past it. The graphics driver's own memory keeps growing while you play, and nothing made room for it.
 
-Most of this comes from 29 open upstream pull requests. [The README](https://github.com/pitxyqq/vodka-slim#whats-different) lists each one.
+- **Streaming follows your card.** On cards under 10 GB, the streaming budgets step down while the card stays past its memory budget, and come back when there is room. The game gives up what it ranks lowest first, so distant textures may look softer when memory is tight. `LARP_STREAM_FIT=0` turns this off.
+- **Less empty video memory.** Memory is reserved in smaller blocks, and idle geometry and ray tracing memory goes back sooner.
+- **Steadier frame pacing** and less waiting between threads.
+- **Small fixes** for mod loading, the mouse wheel, frame generation and the log.
+- **Launcher:** updates now renew `larp.exe` for clip recorders such as Medal, and Windows' list of apps shows the right version.
 
-If you once set `LARP_THIN_PRIORITY=normal-unthrottled` in Windows, remove it: it switches the first improvement off.
+The first start prepares pipelines again and can take a few minutes. Translated shaders are kept.
+
+14 changes come from open upstream pull requests. [The README](https://github.com/pitxyqq/vodka-slim#whats-different) lists each one with its author's pull request.
 
 ## Check the download
 
