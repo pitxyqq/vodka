@@ -785,6 +785,26 @@ fn recording_alias_links_larp_exe_and_never_deletes_a_foreign_one() {
 }
 
 #[test]
+fn recording_alias_replaces_only_an_exact_earlier_release() {
+    let temp = tempfile::tempdir().unwrap();
+    let exe = temp.path().join("vodka.exe");
+    let alias = temp.path().join("larp.exe");
+    fs::write(&exe, b"the new one").unwrap();
+    // SHA-256 of "abc".
+    let stale = [(3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")];
+
+    // The same size is not enough.
+    fs::write(&alias, b"abd").unwrap();
+    assert!(crate::platform::recording_alias_over(&exe, &stale).is_err());
+    assert_eq!(fs::read(&alias).unwrap(), b"abd");
+
+    fs::write(&alias, b"abc").unwrap();
+    assert!(recording_alias(&exe).is_err(), "not a release of ours");
+    assert_eq!(crate::platform::recording_alias_over(&exe, &stale).unwrap(), alias);
+    assert_eq!(fs::read(&alias).unwrap(), b"the new one");
+}
+
+#[test]
 fn recording_alias_keeps_the_medal_shim_target() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();

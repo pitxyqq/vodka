@@ -657,6 +657,13 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
     app.manage(Launcher::new(base));
     instance::enter(app)?;
     if platform::UPDATES { updater::cleanup_old_launcher(); }
+    #[cfg(windows)]
+    if let Err(error) = std::env::current_exe()
+        .map_err(Into::into)
+        .and_then(|exe| platform::checks::refresh_installed_version(&exe, updater::CURRENT_VERSION))
+    {
+        eprintln!("Refreshing the installed version: {error:#}");
+    }
     let play = std::env::args_os().nth(1).is_some_and(|arg| arg == quick_play::ARG);
     quick_play::start(app, play)
 }

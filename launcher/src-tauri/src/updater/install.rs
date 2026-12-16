@@ -450,6 +450,19 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
     Ok(core.parent().context("Missing VODKA directory")?.to_owned())
 }
 
+/// The `larp.exe` beside `core` if it is the launcher's own link to it, or the
+/// copy made where a link is not possible: same size and modification time
+/// (`platform::recording_alias`). It has to leave with the old `core`, or the
+/// next start finds a file it cannot tell from someone else's and leaves it.
+fn alias_of(core: &Path) -> Result<Option<PathBuf>> {
+    let alias = core.with_file_name("larp.exe");
+    let (Some(a), Some(b)) = (metadata(core)?, metadata(&alias).ok().flatten()) else {
+        return Ok(None);
+    };
+    let same = a.is_file() && b.is_file() && a.len() == b.len() && a.modified()? == b.modified()?;
+    Ok(same.then_some(alias))
+}
+
 pub(super) fn apply(
     package: Package,
     root: &Path,
@@ -485,8 +498,19 @@ pub(super) fn apply(
             target = Some(&canonical);
         }
 
+        let alias = if package.vodka
+            && !package.entries.iter().any(|(rel, _)| rel == Path::new("larp.exe"))
+        {
+            alias_of(&root.join("vodka.exe"))?
+        } else {
+            None
+        };
         for (file, dest, bytes) in staged {
             journal.replace(&dest, file, bytes, false)?;
+        }
+        // The next start links the new vodka.exe again.
+        if let Some(alias) = alias {
+            journal.retire(&alias)?;
         }
         journal.retire_shaders(root, &package)?;
         for (file, dest, bytes, running) in launchers {
@@ -631,6 +655,49 @@ mod tests {
         })
         .unwrap();
         assert_eq!(fs::read(core).unwrap(), b"new core");
+    }
+
+    #[test]
+    fn the_recording_alias_leaves_with_the_old_core_and_returns_on_failure() {
+        for link in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let current = root.join("vodka-launcher.exe");
+            let (core, alias) = (root.join("vodka.exe"), root.join("larp.exe"));
+            fs::write(&current, b"launcher").unwrap();
+            fs::write(&core, b"old core").unwrap();
+            if link {
+                fs::hard_link(&core, &alias).unwrap();
+            } else {
+                fs::copy(&core, &alias).unwrap();
+                let time = fs::metadata(&core).unwrap().modified().unwrap();
+                File::options().write(true).open(&alias).unwrap().set_modified(time).unwrap();
+            }
+            apply(package(), root, Some(&current), |_| {
+                assert!(!alias.exists());
+                bail!("launch failed")
+            })
+            .unwrap_err();
+            assert_eq!(fs::read(&core).unwrap(), b"old core");
+            assert_eq!(fs::read(&alias).unwrap(), b"old core");
+
+            fs::remove_file(root.join("vodka-launcher.exe.old")).ok();
+            apply(package(), root, Some(&current), |_| Ok(())).unwrap();
+            assert_eq!(fs::read(&core).unwrap(), b"new core");
+            assert!(!alias.exists());
+        }
+    }
+
+    #[test]
+    fn a_larp_exe_that_is_not_the_alias_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let current = root.join("vodka-launcher.exe");
+        fs::write(&current, b"launcher").unwrap();
+        fs::write(root.join("vodka.exe"), b"old core").unwrap();
+        fs::write(root.join("larp.exe"), b"another build").unwrap();
+        apply(package(), root, Some(&current), |_| Ok(())).unwrap();
+        assert_eq!(fs::read(root.join("larp.exe")).unwrap(), b"another build");
     }
 
     #[test]

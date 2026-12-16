@@ -29,6 +29,34 @@ pub(crate) const RECORDING_ALIAS: &str = "larp.exe";
 const WRAPPER_MARKER: &str = "VODKA-MEDAL-SHIM";
 const WRAPPER_LIMIT: u64 = 1024 * 1024;
 
+/// Size and SHA-256 of the `vodka.exe` in each vodka-slim release whose
+/// updater left the alias behind. Fixed in v0.7.6-slim.6: from there on the
+/// updater removes it (`updater::install`), so this list is complete.
+const STALE_ALIASES: [(u64, &str); 4] = [
+    // v0.7.6-slim.2, .3, .4 and .5
+    (30890496, "4d19a2256277b0e339963f16fc682069da0b946d8403ceaf12619e823d7c4dc4"),
+    (30890496, "4ea57feb5a0999fe274a81293526e2fff4778cba158e4fe37d27dc2a3e1e19bd"),
+    (30890496, "f71668dd2b08941a0ecb9977aadd268c69fe9452d28477c75537269df5ebe7ba"),
+    (30987776, "d4d1a96b641c92d8e116963eb20addfdf9d665e07175fe90864cbd72bb4fca45"),
+];
+
+/// Whether `path` is byte for byte one of `releases`.
+fn is_release(path: &Path, len: u64, releases: &[(u64, &str)]) -> bool {
+    use sha2::{Digest, Sha256};
+    if !releases.iter().any(|(size, _)| *size == len) {
+        return false;
+    }
+    let mut hash = Sha256::new();
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    if std::io::copy(&mut file, &mut hash).is_err() {
+        return false;
+    }
+    let hash = format!("{:x}", hash.finalize());
+    releases.iter().any(|(size, known)| *size == len && *known == hash)
+}
+
 pub(crate) fn is_wrapper_runner(exe: &Path) -> bool {
     let Ok(meta) = fs::metadata(exe) else {
         return false;
@@ -56,10 +84,11 @@ pub(crate) fn is_wrapper_runner(exe: &Path) -> bool {
 ///
 /// An existing `larp.exe` is reused only when it provably is the alias
 /// (same size and modification time as `exe`: a hard link to it, or the
-/// copy fallback made from it). Anything else - a real runner from another
-/// build placed in this folder, or a stale alias left by an older `exe` -
-/// is left untouched and reported as an error, so the caller starts `exe`
-/// itself; delete the foreign file by hand to re-enable the alias.
+/// copy fallback made from it). One that is byte for byte the `vodka.exe` of
+/// an earlier vodka-slim release ([`STALE_ALIASES`]) was left by an update and
+/// is replaced. Anything else, such as a real runner from another build placed
+/// in this folder, is left untouched and reported as an error, so the caller
+/// starts `exe` itself; delete the foreign file by hand to re-enable the alias.
 /// Creation never truncates a racing file: the link fails if the name
 /// appeared meanwhile, and the copy fallback opens with create-new.
 ///
@@ -68,6 +97,10 @@ pub(crate) fn is_wrapper_runner(exe: &Path) -> bool {
 /// and the wrapper itself starts it as `larp.exe`. Start the wrapper unchanged
 /// so its own compatibility steps (CPU marker, GPU preference sync) still run.
 pub(crate) fn recording_alias(exe: &Path) -> std::io::Result<PathBuf> {
+    recording_alias_over(exe, &STALE_ALIASES)
+}
+
+pub(crate) fn recording_alias_over(exe: &Path, stale: &[(u64, &str)]) -> std::io::Result<PathBuf> {
     if exe
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case(RECORDING_ALIAS))
@@ -88,10 +121,13 @@ pub(crate) fn recording_alias(exe: &Path) -> std::io::Result<PathBuf> {
             mirror_gpu_preference(exe, &alias);
             return Ok(alias);
         }
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::AlreadyExists,
-            "larp.exe already exists and is not the recording alias for this vodka.exe",
-        ));
+        if !current.is_file() || !is_release(&alias, current.len(), stale) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "larp.exe already exists and is not the recording alias for this vodka.exe",
+            ));
+        }
+        fs::remove_file(&alias)?;
     }
     if fs::hard_link(exe, &alias).is_err() {
         let mut dest = fs::OpenOptions::new().write(true).create_new(true).open(&alias)?;
