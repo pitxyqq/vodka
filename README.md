@@ -321,7 +321,11 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
 ```
 
-Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
+Choose **Settings → Advanced → Shader preparation**. All modes translate shaders. **Fast** stops there. On hardware, **Balanced** also prepares the same compute pipelines used during play. **Full**, the launcher default, additionally translates quad-mask pixel shaders recorded during earlier play. Graphics pipelines still need the game's actual render state and are prepared at launch. With `LARP_WARP=1`, Balanced checks compute and previously drawn shaders, and Full checks all translated shaders. These software checks leave hardware pipeline blobs alone.
+
+On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
+
+Hardware preparation checks each saved compute pipeline on the current driver. It can repair stale or damaged entries without clearing the rest of the cache.
 
 ## Diagnosing long frames
 

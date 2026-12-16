@@ -18,9 +18,9 @@ use super::{VertexStubs, check_pipeline, lock, open_host, worker_threads};
 pub enum PrepareMode {
     /// Translate shaders without the additional D3D12 pipeline checks.
     Fast,
-    /// Also warm compute and shaders from previously drawn graphics pipelines.
+    /// Also prepare gameplay compute pipelines. WARP checks compute and previously drawn shaders.
     Balanced,
-    /// Request a host pipeline for every successfully translated shader.
+    /// Also prepare recorded quad pixel variants. WARP checks every translated shader.
     Full,
 }
 
@@ -431,6 +431,57 @@ fn preparation_device<H>(
     open_host(pipelines, make_device)
 }
 
+#[derive(Default)]
+struct CompileGate {
+    active: Mutex<usize>,
+    available: Condvar,
+}
+
+impl CompileGate {
+    fn acquire(&self, budget: &impl Fn() -> usize) -> CompilePermit<'_> {
+        let mut active = lock(&self.active);
+        loop {
+            let slots = budget().max(1);
+            if *active < slots {
+                *active += 1;
+                return CompilePermit(self);
+            }
+            active = self
+                .available
+                .wait_timeout(active, LIMIT_INTERVAL)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+    }
+}
+
+struct CompilePermit<'a>(&'a CompileGate);
+
+impl Drop for CompilePermit<'_> {
+    fn drop(&mut self) {
+        let mut active = lock(&self.0.active);
+        *active -= 1;
+        self.0.available.notify_one();
+    }
+}
+
+fn prepare_worker_counts(
+    jobs: Option<usize>,
+    logical: usize,
+    pipelines: bool,
+    hardware_real: bool,
+    amd: bool,
+    hardware_cap: usize,
+) -> (usize, usize) {
+    if hardware_real {
+        let translate_threads = jobs.unwrap_or(logical).clamp(1, logical.max(24));
+        let compile_cap = hardware_cap.clamp(1, translate_threads);
+        return (translate_threads, compile_cap);
+    }
+    let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
+    (threads, threads)
+}
+
 pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usize>) -> Result<()> {
     let failures_before = larp_gpu::shader_cache::store_failures();
     let pipelines = mode != PrepareMode::Fast;
@@ -440,14 +491,18 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
-    let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?
-        .map(|h| (h, host::stub_ps()));
-    let mesh_support = device
+    let device = preparation_device(mode, d3d12x::prepare_host_for_cache, larp_gpu::shader_cache::pipeline_host)?;
+    let hardware_real = device.is_some() && !larp_gpu::pipeline::offline_warp();
+    let warp = device.filter(|_| !hardware_real).map(|h| (h, host::stub_ps()));
+    if hardware_real {
+        larp_gpu::pipeline::start_driver_cache_trim();
+    }
+    let mesh_support = warp
         .as_ref()
         .and_then(|(h, _)| larp_gpu::mesh_shader_support(&h.device));
     #[cfg(feature = "diagnostics")]
     if pipelines {
-        tracing::debug!(?mesh_support, "shader preparation: selected device validation capability");
+        tracing::debug!(?mesh_support, hardware_real, "shader preparation: selected device validation capability");
     }
 
     println!("cache_dir    {}", cache_dir.display());
@@ -464,8 +519,12 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // This pool starts before discovery, so unlike a batch it cannot cap
     // an excessive --jobs value by the number of containers in advance.
     let amd = emit::host_is_amd();
-    let threads = worker_threads(jobs, logical, pipelines, amd, |n| n).min(logical.max(24));
+    let hardware_cap = larp_gpu::pipeline::hardware_prepare_workers(logical, amd);
+    let (threads, compile_cap) =
+        prepare_worker_counts(jobs, logical, pipelines, hardware_real, amd, hardware_cap);
     let slots = || larp_gpu::pipeline::compile_budget(threads);
+    let compile_slots = || larp_gpu::pipeline::compile_budget(compile_cap).0;
+    let compile_gate = CompileGate::default();
     let queue = Queue::default();
     let stats = Mutex::new(Stats::default());
     // A failed stub pair does not identify a failing gameplay pipeline.
@@ -474,7 +533,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     #[cfg(feature = "diagnostics")]
     let rejection_samples = std::sync::atomic::AtomicUsize::new(0);
     let start = Instant::now();
-    let drawn = if mode == PrepareMode::Balanced {
+    let drawn = if mode == PrepareMode::Balanced && !hardware_real {
         larp_gpu::pipeline::drawn_shaders_to_prepare()
     } else {
         HashSet::new()
@@ -494,38 +553,53 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                 let before = Instant::now();
                 let mut shader = d3d12x::warm_container(&bytes);
                 let shader_time = before.elapsed();
-                let mut pipeline_time = Duration::ZERO;
+                let before = Instant::now();
                 let mut check = PipelineCheck::NotRequested;
-                if let Some(device) = &device {
-                    let before = Instant::now();
+                let failure = if hardware_real && shader.as_ref().map_or(true, |s| s.stage == HwStage::Cs) {
+                    // An untranslated container can still have an interface-only
+                    // replacement. Its stage is only known after resolution.
                     let hex = hash.to_hex();
                     let name = &hex[..16];
-                    let used = !drawn.is_empty() && drawn.contains(name);
-                    // An untranslated program can still have a replacement with
-                    // its own interface. Only then do we learn its stage here.
-                    if (!amd || !larp_gpu::pipeline::left_out_on_amd(name))
-                        && shader.as_ref().map_or(true, |s| mode.wants_pipeline(s.stage, used))
-                    {
-                        shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
-                        if let Ok(s) = &shader {
-                            check = mode.check_resolved(s.stage, used, mesh_support, || {
-                                let result = check_pipeline(device, name, s, &mut stubs);
-                                #[cfg(feature = "diagnostics")]
-                                if let Err(error) = &result
-                                    && rejection_samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
-                                {
-                                    tracing::debug!(container = name, stage = ?s.stage, %error, "shader preparation: pipeline check failed");
-                                }
-                                result.is_ok()
-                            });
+                    let _permit = compile_gate.acquire(&compile_slots);
+                    match larp_gpu::pipeline::prepare_hardware_compute_pipeline(bytes, name, shader) {
+                        Ok(result) => {
+                            if let Some(ok) = result {
+                                check = PipelineCheck::Attempted(ok);
+                            }
+                            None
+                        }
+                        Err(err) => Some(err),
+                    }
+                } else {
+                    if let Some(device) = &warp {
+                        let hex = hash.to_hex();
+                        let name = &hex[..16];
+                        let used = !drawn.is_empty() && drawn.contains(name);
+                        if (!amd || !larp_gpu::pipeline::left_out_on_amd(name))
+                            && shader.as_ref().map_or(true, |s| mode.wants_pipeline(s.stage, used))
+                        {
+                            shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
+                            if let Ok(s) = &shader {
+                                check = mode.check_resolved(s.stage, used, mesh_support, || {
+                                    let result = check_pipeline(device, name, s, &mut stubs);
+                                    #[cfg(feature = "diagnostics")]
+                                    if let Err(error) = &result
+                                        && rejection_samples.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+                                    {
+                                        tracing::debug!(container = name, stage = ?s.stage, %error, "shader preparation: pipeline check failed");
+                                    }
+                                    result.is_ok()
+                                });
+                            }
                         }
                     }
-                    pipeline_time = before.elapsed();
-                }
-                drop(bytes);
+                    drop(bytes);
+                    shader.err()
+                };
+                let pipeline_time = if pipelines { before.elapsed() } else { Duration::ZERO };
                 queue.finish(size);
                 let mut s = lock(&stats);
-                s.record(shader.as_ref().err().map(|why| (why.as_str(), hash)), check);
+                s.record(failure.as_deref().map(|why| (why, hash)), check);
                 s.shader_time += shader_time;
                 s.pipeline_time += pipeline_time;
                 s.report_completion(print_status);
@@ -552,6 +626,13 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         println!("prepared     0/0 shaders (no shader containers found)");
         return Ok(());
     }
+    let (hits, misses) = d3d12x::shader_cache_stats();
+    let quads = if hardware_real && mode == PrepareMode::Full {
+        larp_gpu::pipeline::warm_recorded_quad_shaders(threads)
+    } else {
+        0
+    };
+    let blob_errors = if hardware_real { larp_gpu::pipeline::flush_pipeline_cache() } else { 0 };
     let s = stats.into_inner().unwrap();
     if s.unsupported_mesh != 0 {
         eprintln!(
@@ -565,9 +646,8 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             s.failed_pipelines,
         );
     }
-    let (hits, misses) = d3d12x::shader_cache_stats();
     println!(
-        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} mode={mode:?} history_ms={}",
+        "timing       wall_ms={} scan_ms={} dedup_ms={} enqueue_ms={} shader_worker_ms={} pipeline_worker_ms={} workers={threads} compile_workers={compile_cap} quad_shaders={quads} mode={mode:?} history_ms={}",
         start.elapsed().as_millis(),
         discovery.as_millis(),
         hashing.as_millis(),
@@ -588,7 +668,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     // A usable shader in this process is not a warm entry for the next
     // launch. Finish all work and preserve the summary before failing.
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
-    check_cache_writes(failures)
+    check_cache_writes(failures + blob_errors)
 }
 
 fn check_cache_writes(failures: u64) -> Result<()> {
@@ -1510,5 +1590,42 @@ mod tests {
         assert_eq!(submitted.load(Ordering::Acquire), 2);
         assert_eq!(lock(&reports).len(), before_abort);
         Ok(())
+    }
+
+    #[test]
+    fn hardware_prepare_uses_full_translation_pool_and_gated_compile_cap() {
+        // Hardware Balanced/Full: translate at full logical cores, gate D3D12
+        // compute compiles to hardware_cap (e.g. 14 on 16T 32GB NVIDIA, 8 on AMD).
+        assert_eq!(prepare_worker_counts(None, 16, true, true, false, 14), (16, 14));
+        assert_eq!(prepare_worker_counts(None, 16, true, true, true, 8), (16, 8));
+        assert_eq!(prepare_worker_counts(Some(6), 16, true, true, false, 14), (6, 6));
+        assert_eq!(prepare_worker_counts(Some(20), 16, true, true, false, 14), (20, 14));
+        assert_eq!(prepare_worker_counts(Some(32), 32, true, true, true, 8), (32, 8));
+        assert_eq!(prepare_worker_counts(Some(0), 16, true, true, true, 8), (1, 1));
+        // WARP / Fast retain existing worker_threads rules.
+        assert_eq!(prepare_worker_counts(None, 16, true, false, false, 14), (12, 12));
+        assert_eq!(prepare_worker_counts(None, 16, true, false, true, 8), (8, 8));
+        assert_eq!(prepare_worker_counts(None, 16, false, false, false, 14), (16, 16));
+    }
+
+    #[test]
+    fn compile_gate_limits_concurrent_driver_compiles() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let gate = CompileGate::default();
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let _permit = gate.acquire(&|| 2);
+                    let now = active.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(now, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(10));
+                    active.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+        });
+        assert!(peak.load(Ordering::Relaxed) <= 2);
+        assert_eq!(active.load(Ordering::Relaxed), 0);
     }
 }

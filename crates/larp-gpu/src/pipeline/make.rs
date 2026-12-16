@@ -1946,7 +1946,7 @@ fn listed_quad_key<'a>(recorded: &[(&str, String)], p: &'a Pending) -> Cow<'a, s
 
 /// A quad draw also uses the base pipeline. Older histories may contain
 /// just the base in quad-pipelines.txt or just the variant's drawn key.
-fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) -> (bool, bool) {
+pub(super) fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) -> (bool, bool) {
     let variant = quads.contains(key) || with_quad_key(key, |variant| drawn.contains(variant));
     (variant || drawn.contains(key), variant)
 }
@@ -3294,6 +3294,31 @@ fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, amd
     }
     let cap = if amd { 8 } else { usize::MAX };
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
+}
+
+/// The most pipelines `prepare-shaders` builds at once. The title is not
+/// running, so more of the memory is free than [`memory_cap`] counts on.
+fn offline_workers_for(logical: usize, ram_gib: Option<u64>, amd: bool) -> usize {
+    let memory = match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 8,
+        Some(gb) if gb <= 32 => 14,
+        Some(gb) if gb <= 64 => 20,
+        Some(_) => 24,
+        None => 8,
+    };
+    // Leave two for the driver's own compiler threads and the writers.
+    let logical = if logical >= 8 { logical - 2 } else { logical };
+    logical.min(memory).min(if amd { 8 } else { usize::MAX }).max(1)
+}
+
+/// The ceiling for a `prepare-shaders` run now: one worker for each GiB of
+/// free memory and commit, whichever is less. `compile_budget` lowers it
+/// again while memory runs short.
+pub(super) fn hardware_prepare_workers(logical: usize, amd: bool) -> usize {
+    let most = offline_workers_for(logical, total_ram_gib(), amd);
+    let free = avail_memory_headroom().map(|(commit, ram)| commit.min(ram) >> 30);
+    free.map_or(most, |gb| most.min(usize::try_from(gb).unwrap_or(usize::MAX).max(THROTTLED_WORKERS)))
 }
 
 /// Free physical RAM each pipeline worker is sized for at the start
@@ -5168,6 +5193,41 @@ mod tests {
             assert!(!queue.pause_for_memory(0, || panic!("last worker cannot pause")));
             assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         }
+    }
+
+    #[test]
+    fn offline_preparation_uses_more_workers_than_a_run() {
+        assert_eq!(offline_workers_for(16, Some(16), false), 4);
+        assert_eq!(offline_workers_for(16, Some(31), false), 14);
+        assert_eq!(offline_workers_for(12, Some(31), false), 10);
+        assert_eq!(offline_workers_for(32, Some(63), false), 20);
+        assert_eq!(offline_workers_for(32, Some(128), true), 8);
+        assert_eq!(offline_workers_for(2, Some(8), false), 2);
+        // The caps of a run stay as they were.
+        assert_eq!(hold_workers_for(16, Some(31)), 8);
+    }
+
+    #[test]
+    fn recorded_pixels_union_both_histories_and_deduplicate_shared_programs() {
+        use super::super::created::{Record, replay_record};
+        let record = |vertex: &str, pixel: Option<&str>| {
+            let mut item = Record::new(true);
+            item.shader(&test_shader("vertex", vertex));
+            if let Some(hash) = pixel {
+                item.shader(&test_shader("pixel", hash));
+            }
+            replay_record(&item)
+        };
+        let a = "abcd000000000001";
+        let b = "abcd000000000002";
+        let c = "abcd000000000003";
+        let list = vec![
+            record(a, Some(a)), record(b, Some(a)), record(c, Some(b)),
+            record(c, Some(c)), record(c, None),
+        ];
+        let drawn = HashSet::from([quad_key(&list[2].key()), list[3].key()]);
+        let quads = HashSet::from([list[0].key(), list[1].key(), list[4].key()]);
+        assert_eq!(super::super::recorded_pixels(list, &drawn, &quads), HashSet::from([a.into(), b.into()]));
     }
 
     #[test]

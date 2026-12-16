@@ -164,6 +164,17 @@ impl Schedule {
         })
     }
 
+    /// Pull the very first automatic/pressure look forward to 15 s so large
+    /// NVIDIA DXCache mappings are trimmed promptly during startup compiles
+    /// instead of sitting in the working set for a full minute.
+    fn look_interval(self, look: u32, adaptive: bool) -> Duration {
+        if look == 1 && adaptive {
+            Duration::from_secs(15)
+        } else {
+            self.interval()
+        }
+    }
+
     fn adaptive(self, nvidia: bool, wine: bool) -> bool {
         nvidia && !wine && matches!(self, Self::Automatic | Self::Pressure)
     }
@@ -359,7 +370,6 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
     let trim = schedule != Schedule::Report;
-    let every = schedule.interval();
     let trial = adaptive && schedule == Schedule::Pressure;
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
     let inspect = |look: Option<u32>, early: bool| {
@@ -455,6 +465,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let proactive = adaptive;
     let mut bursts = BurstTimer::default();
     for look in 1..=LOOKS {
+        let every = schedule.look_interval(look, adaptive);
         let mut sleep = |dt| {
             if proactive {
                 bursts.wait(Some(Instant::now() + dt), || inspect(None, false));
@@ -904,12 +915,16 @@ mod tests {
             assert!(schedule.adaptive(true, false));
             assert!(!schedule.adaptive(false, false));
             assert!(!schedule.adaptive(true, true));
+            assert_eq!(schedule.look_interval(1, true), Duration::from_secs(15));
+            assert_eq!(schedule.look_interval(2, true), Duration::from_secs(60));
+            assert_eq!(schedule.look_interval(1, false), Duration::from_secs(60));
         }
         assert!(!Schedule::Automatic.keep_waiting(1, false));
         for (value, secs) in [("report", 60), ("60", 60), ("8", 8), ("2", 2)] {
             let schedule = Schedule::parse(Some(value)).unwrap();
             assert!(!schedule.adaptive(true, false));
             assert_eq!(schedule.interval(), Duration::from_secs(secs));
+            assert_eq!(schedule.look_interval(1, false), Duration::from_secs(secs));
             assert_eq!(schedule == Schedule::Report, value == "report");
         }
         for value in ["0", "off", "", "invalid"] {
