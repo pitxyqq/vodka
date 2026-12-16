@@ -472,26 +472,19 @@ impl std::ops::Deref for HostLease {
 
 impl Drop for HostLease {
     fn drop(&mut self) {
-        if !*self.ran.get_mut() {
-            // One as the pool gives it out, closed and given back and not
-            // opened since, holds nothing and was not run either: the spare
-            // a back list over `BACKS_MOST` carries ([`spare_list`]). It is
-            // kept like one that ran: freeing it and making the next spare,
-            // dozens a frame, took the driver's lock both times.
-            if !self
+        // One as the pool gives it out, closed and given back and not
+        // opened since, holds nothing and was not run either: the spare a
+        // back list over `BACKS_MOST` carries ([`spare_list`]). It is kept
+        // like one that ran: freeing it and making the next spare, dozens a
+        // frame, took the driver's lock both times.
+        let spare = !*self.ran.get_mut();
+        if spare
+            && !self
                 .host
                 .as_ref()
                 .is_some_and(crate::host::HostList::released)
-            {
-                return;
-            }
-            let kept = SPARES_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            if kept.is_power_of_two() && kept >= 1024 {
-                tracing::info!(
-                    kept,
-                    "command lists: unused spare host lists kept for reuse"
-                );
-            }
+        {
+            return;
         }
         let Some(host) = self.host.take() else { return };
         if IDLE_FULL.load(std::sync::atomic::Ordering::Acquire) {
@@ -515,6 +508,17 @@ impl Drop for HostLease {
         } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            return;
+        }
+        drop(idle);
+        if spare {
+            let kept = SPARES_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if kept.is_power_of_two() && kept >= 1024 {
+                tracing::info!(
+                    kept,
+                    "command lists: unused spare host lists kept for reuse"
+                );
+            }
         }
     }
 }
@@ -3280,7 +3284,9 @@ mod wait_tests;
 mod lease_tests {
     use windows::core::Interface;
 
-    use super::{HostLease, IDLE};
+    use std::sync::atomic::Ordering;
+
+    use super::{HostLease, IDLE, IDLE_FULL, SPARES_KEPT};
     use crate::host::host;
     use crate::queue::QUEUE_TEST;
 
@@ -3299,8 +3305,14 @@ mod lease_tests {
         assert!(spare.released());
         let raw = spare.list.as_raw();
         let before = idle_direct();
+        let counted = SPARES_KEPT.load(Ordering::Relaxed);
         drop(HostLease::new(spare));
         assert_eq!(idle_direct(), before + 1, "the spare is kept");
+        assert_eq!(
+            SPARES_KEPT.load(Ordering::Relaxed),
+            counted + 1,
+            "a kept spare is counted"
+        );
         let again = super::idle_list(false).expect("the kept spare");
         assert_eq!(
             again.list.as_raw(),
@@ -3318,6 +3330,19 @@ mod lease_tests {
             idle_direct(),
             before,
             "an opened list that never ran is not kept"
+        );
+
+        // With the pool full a spare is freed, and not counted as kept.
+        let spare = host.new_closed_list_for(false).expect("a closed host list");
+        let counted = SPARES_KEPT.load(Ordering::Relaxed);
+        let full = IDLE_FULL.swap(true, Ordering::AcqRel);
+        drop(HostLease::new(spare));
+        IDLE_FULL.store(full, Ordering::Release);
+        assert_eq!(idle_direct(), before, "a full pool keeps nothing");
+        assert_eq!(
+            SPARES_KEPT.load(Ordering::Relaxed),
+            counted,
+            "a spare that was freed is not counted"
         );
     }
 }
