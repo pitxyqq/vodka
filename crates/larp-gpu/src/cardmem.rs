@@ -609,6 +609,9 @@ pub(crate) fn pressure_tick(frame: u64) {
     }
     let card = figures();
     release_empty_texture_heap(card);
+    if let Some(f) = usable_figures(card) {
+        crate::pager::fit_tick(frame, f);
+    }
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -745,6 +748,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         no_room,
         pool_mb = mb(pool),
         pool_budget_mb = mb(pool_budget),
+        category_percent = crate::pager::fit_percent(),
+        streamed_free_mb = mb(a.streamed_free),
         refused,
         level,
         // (Each host pipeline's code lies in the card's memory in no pool:

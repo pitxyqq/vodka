@@ -143,6 +143,12 @@ const CARD_KINDS: [Kind; 3] = [Kind::Card, Kind::CardTilesFixed, Kind::CardGeome
 const SMALL_CARD_HEAP: u64 = 64 << 20;
 const SMALL_CARD: u64 = 10 << 30;
 
+/// [`Kind::Card`]'s heaps on such a card: long runs held 150-290 MB of free
+/// pieces in 64 MiB heaps no one of which was empty, on a card past its
+/// budget. The largest buffer placed still fits.
+const SMALL_CARD_BUFFER_HEAP: u64 = 32 << 20;
+const _: () = assert!(SMALL_CARD_BUFFER_HEAP >= MOST);
+
 /// The heap size for a card of `dedicated` bytes of its own memory (0:
 /// unknown).
 /// (LarpCity PR #5691.)
@@ -178,7 +184,10 @@ fn selected_heap_size(kind: Kind, automatic: impl FnOnce() -> u64, card: Option<
     match kind {
         Kind::CardTilesFixed => FIXED_TILE_HEAP,
         Kind::CardGeometry => GEOMETRY_TILE_HEAP,
-        Kind::Card => card.unwrap_or_else(automatic),
+        Kind::Card => card.unwrap_or_else(|| match automatic() {
+            SMALL_CARD_HEAP => SMALL_CARD_BUFFER_HEAP,
+            size => size,
+        }),
         Kind::Upload | Kind::ReadBack | Kind::Shared => automatic(),
     }
 }
@@ -1086,7 +1095,9 @@ mod tests {
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(Kind::CardTilesFixed as usize, 4);
         assert_eq!(heap_size_of(Kind::CardTilesFixed), FIXED_TILE_HEAP);
-        assert_eq!(selected_heap_size(Kind::Card, heap_size, None), heap_size());
+        // (Buffers have smaller heaps on a small card.)
+        let buffers = if heap_size() == SMALL_CARD_HEAP { SMALL_CARD_BUFFER_HEAP } else { heap_size() };
+        assert_eq!(selected_heap_size(Kind::Card, heap_size, None), buffers);
         // (LarpCity PR #5691: HEAP on a large card, SMALL_CARD_HEAP under 10 GiB.)
         assert!(heap_size() == HEAP || heap_size() == SMALL_CARD_HEAP);
         // The fixed chunks (a structure's 64 KiB tile, the positions' pool's 1 MiB) fit,
@@ -1308,7 +1319,8 @@ mod tests {
             assert_eq!(card, None);
             for dedicated in [0, 6 << 30, 12 << 30] {
                 let auto = heap_size_for(dedicated);
-                assert_eq!(selected_heap_size(Kind::Card, || auto, card), auto);
+                let buffers = if dedicated == 6 << 30 { SMALL_CARD_BUFFER_HEAP } else { auto };
+                assert_eq!(selected_heap_size(Kind::Card, || auto, card), buffers);
             }
         }
     }

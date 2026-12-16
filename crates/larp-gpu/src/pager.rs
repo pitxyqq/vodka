@@ -538,6 +538,9 @@ fn lower_categories() {
     // SAFETY: init is paused in the pager's open, before any hand-out;
     // the resolved counters and ten categories are live title memory.
     let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
+    if ASKED.load(Relaxed) == 0 && crate::cardmem::tight_budget() {
+        fit_arm(categories.map(|c| c[1]));
+    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
@@ -1987,6 +1990,118 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {
 }
 
 // ---------------------------------------------------------------------------
+// The categories' fit to the card.
+//
+// The category budgets are set once, at the launch ([`lower_categories`]),
+// while what the driver holds in no pool's name keeps growing: on an RTX 5060
+// from 0.9 to 1.65 GB in 90 minutes. The card then stays past its budget, the
+// system pages, and the same scenes fall from 29 to 19-23 frames a second. So
+// on a small card the launch's category budgets go down by a step while the
+// card stays past its budget, and back up once it has had room for a while.
+// The title fits its categories by lowering the level caps of the owners it
+// ranks lowest; the total pool, which admits required loads, is not touched.
+
+/// The launch's category budgets, in twentieths of which the fit is counted.
+static FIT: Mutex<Option<Fit>> = Mutex::new(None);
+const FIT_WHOLE: u64 = 20;
+/// The least the fit goes to: three fifths of the launch's budgets.
+const FIT_LEAST: u64 = 12;
+/// Frames between two looks (a second at 30), and the looks in a row past
+/// the budget, or with room, before a step.
+const FIT_FRAMES: u64 = 30;
+const FIT_OVER: u32 = 3;
+const FIT_ROOM: u32 = 20;
+
+#[derive(Clone, Copy, Debug)]
+struct Fit {
+    launch: [u64; CATEGORIES],
+    part: u64,
+    over: u32,
+    room: u32,
+}
+
+impl Fit {
+    fn new(launch: [u64; CATEGORIES]) -> Fit {
+        Fit { launch, part: FIT_WHOLE, over: 0, room: 0 }
+    }
+
+    fn budgets(&self) -> [u64; CATEGORIES] {
+        self.launch.map(|b| (b * self.part / FIT_WHOLE) & !0xFFFF)
+    }
+
+    /// One look's step: whether the budgets changed.
+    fn step(&mut self, over: bool, room: bool) -> bool {
+        self.over = if over { self.over + 1 } else { 0 };
+        self.room = if room { self.room + 1 } else { 0 };
+        let part = if self.over >= FIT_OVER {
+            self.over = 0;
+            (self.part - 1).max(FIT_LEAST)
+        } else if self.room >= FIT_ROOM {
+            self.room = 0;
+            (self.part + 1).min(FIT_WHOLE)
+        } else {
+            self.part
+        };
+        std::mem::replace(&mut self.part, part) != part
+    }
+}
+
+/// `LARP_STREAM_FIT=0` leaves the launch's category budgets as they are.
+fn fit_arm(launch: [u64; CATEGORIES]) {
+    let on = !matches!(std::env::var("LARP_STREAM_FIT").as_deref(), Ok("0" | "off" | "false"));
+    *FIT.lock().unwrap_or_else(|e| e.into_inner()) = on.then(|| Fit::new(launch));
+}
+
+/// The part of the launch's category budgets now given, in percent.
+pub(crate) fn fit_percent() -> u64 {
+    let fit = FIT.lock().unwrap_or_else(|e| e.into_inner());
+    fit.map_or(100, |f| f.part * 100 / FIT_WHOLE)
+}
+
+/// Steps the fit for the title's frame `frame`, with the card's figures.
+pub(crate) fn fit_tick(frame: u64, card: crate::cardmem::Figures) {
+    if !frame.is_multiple_of(FIT_FRAMES) || ARENA.arena().1 == 0 {
+        return;
+    }
+    let mut g = FIT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(fit) = g.as_mut() else { return };
+    let before = fit.budgets();
+    if !fit.step(card.over_budget(), !card.near_budget()) {
+        return;
+    }
+    // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
+    if unsafe { replace_categories(title(), &before, &fit.budgets()) } {
+        tracing::info!(
+            percent = fit.part * 100 / FIT_WHOLE,
+            card_mb = card.used >> 20,
+            budget_mb = card.budget >> 20,
+            "streamed memory: category budgets fitted to the card, percent of the launch's"
+        );
+    } else {
+        tracing::warn!("streamed memory: the title set its category budgets again; they stay as it set them");
+        *g = None;
+    }
+}
+
+/// Puts `new` in the title's category budgets if they are still `old`.
+///
+/// # Safety
+/// The category array is live title memory.
+unsafe fn replace_categories(t: &Title, old: &[u64; CATEGORIES], new: &[u64; CATEGORIES]) -> bool {
+    let at = |i: usize| (t.categories + i * 8) as *mut u64;
+    // SAFETY: the caller's; aligned words the title reads one at a time.
+    unsafe {
+        if (0..CATEGORIES).any(|i| at(i).read_volatile() != old[i]) {
+            return false;
+        }
+        for (i, &v) in new.iter().enumerate() {
+            at(i).write_volatile(v);
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
 // The elastic budget.
 //
 // The pool budget the title runs with is its own; a new scene asks for more
@@ -2213,6 +2328,43 @@ mod tests {
             map[4 + 3 * i] = size;
         }
         map
+    }
+
+    #[test]
+    fn the_category_fit_steps_down_past_the_budget_and_back_with_room() {
+        let launch = [1 << 30, 20 << 16, 0, 0, 0, 0, 0, 0, 0, 0];
+        let mut f = Fit::new(launch);
+        assert_eq!(f.budgets(), launch);
+        // A short spike changes nothing.
+        assert!(!f.step(true, false) && !f.step(true, false) && !f.step(false, false) && !f.step(true, false));
+        assert!(!f.step(true, false) && f.step(true, false));
+        assert_eq!(f.budgets()[1], 19 << 16);
+        for _ in 0..1000 {
+            f.step(true, false);
+        }
+        assert_eq!(f.part, FIT_LEAST);
+        // Between the two it holds.
+        for _ in 0..1000 {
+            assert!(!f.step(false, false));
+        }
+        assert_eq!((0..FIT_ROOM).filter(|_| f.step(false, true)).count(), 1);
+        for _ in 0..1000 {
+            f.step(false, true);
+        }
+        assert_eq!(f.budgets(), launch);
+    }
+
+    #[test]
+    fn category_budgets_the_title_changed_are_left_alone() {
+        let mut live = [7u64 << 16; CATEGORIES];
+        let t = Title { lock: 0, lock_fn: 0, unlock_fn: 0, used: 0, budget: 0, starved: 0, peak: 0, categories: live.as_mut_ptr() as usize };
+        let (old, new) = ([7 << 16; CATEGORIES], [6 << 16; CATEGORIES]);
+        // SAFETY: `live` outlives the calls.
+        assert!(unsafe { replace_categories(&t, &old, &new) });
+        // SAFETY: as above.
+        assert!(!unsafe { replace_categories(&t, &old, &new) });
+        // SAFETY: the array the two calls went to.
+        assert_eq!(unsafe { (&raw const live).read_volatile() }, new);
     }
 
     #[test]
