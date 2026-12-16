@@ -103,6 +103,11 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             },
         );
     };
+    // This launcher only knows its own release's files. Main VODKA's pack came
+    // verified from its release, and anything else was moved out with it.
+    if let Some(version) = main_pack(config, &dir) {
+        return Check::new("shaders", title, Status::Ok, format!("Shader files from main VODKA v{version}."));
+    }
     let audit = audit_shader_replace(&dir);
     if !audit.foreign_files.is_empty() {
         let n = audit.foreign_files.len();
@@ -169,9 +174,19 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     )
 }
 
+/// The version of main VODKA whose shader pack `dir` is: the one beside its
+/// `vodka.exe`. A folder chosen elsewhere is checked as before.
+pub(crate) fn main_pack(config: &Config, dir: &Path) -> Option<String> {
+    let core = &config.paths.larp_exe;
+    (dir == core.with_file_name("shader-replace")).then(|| crate::updater::main_version(core))?
+}
+
 pub(crate) fn clean_shaders(config: &Config, root: &Path) -> Result<String> {
     let dir = resolve_shader_replace_dir(config, root)
         .context("Could not find the shader-replace folder to clean.")?;
+    if main_pack(config, &dir).is_some() {
+        return Ok("shader-replace is already clean.".into());
+    }
     let audit = audit_shader_replace(&dir);
     let mut removed = 0usize;
     for file in &audit.foreign_files {
@@ -218,6 +233,37 @@ mod tests {
             assert!(check.detail.contains(name.as_str()));
             fs::write(dir.join(name), b"fixture").unwrap();
         }
+    }
+
+    #[test]
+    fn main_vodkas_own_pack_is_neither_flagged_nor_cleaned() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        fs::create_dir(&dir).unwrap();
+        let newer = dir.join("0123456789abcdef.compute.dxil");
+        fs::write(&newer, b"a later release").unwrap();
+        let mut config = Config::default();
+        config.paths.shader_replace.clear();
+        config.paths.larp_exe = temp.path().join("vodka.exe");
+        let id = "bbbbbbbbbbbb-20261213000000";
+        fs::write(&config.paths.larp_exe, format!("MZ VODKA-BUILD-ID:{id};")).unwrap();
+        let check = || crate::pcsetup::check_shader_replace(&config, temp.path());
+        assert_eq!(check().status, Status::Bad);
+
+        let marker = temp.path().join("main-vodka.json");
+        fs::write(&marker, format!(r#"{{"version":"0.8.0","build":"{id}"}}"#)).unwrap();
+        assert_eq!((check().status, check().fix.is_none()), (Status::Ok, true));
+        assert!(check().detail.contains("v0.8.0"));
+        clean_shaders(&config, temp.path()).unwrap();
+        assert!(newer.exists());
+
+        // A folder chosen elsewhere is still held to this release's files.
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("0123456789abcdef.compute.dxil"), b"foreign").unwrap();
+        let mut elsewhere = config.clone();
+        elsewhere.paths.shader_replace = other;
+        assert_eq!(crate::pcsetup::check_shader_replace(&elsewhere, temp.path()).status, Status::Bad);
     }
 
     #[test]

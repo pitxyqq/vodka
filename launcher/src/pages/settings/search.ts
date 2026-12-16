@@ -36,7 +36,7 @@ export function searchAliases(key: string, def?: Definition): string[] {
   if (key.startsWith('runner-')) parts.push('Launch overrides', 'Inherit')
   if (key === 'neural_rendering' || key === 'neural_rendering_scale') parts.push('DLSS5', 'DLSS 5')
   if (key === 'importSaves') parts.push('Import saves')
-  if (key === 'version') parts.push('Other versions', 'Previous versions')
+  if (key === 'version') parts.push('Other versions', 'Previous versions', 'Try main VODKA', 'Back to vodka-slim')
   if (key === 'desktopShortcut') parts.push('Desktop shortcut', 'Create shortcut', 'Remove shortcut')
   if (key === 'rememberWindowState') parts.push('Remember window size and maximized state')
   return [key, ...parts.flatMap(part => part ? [part, t(part)] : [])]

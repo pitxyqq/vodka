@@ -103,6 +103,7 @@ Section "Uninstall"
 
   ; Remove only files/folders installed by VODKA (preserve user files if any)
   !include "${UNINSTALL_FILES}"
+  Delete "$INSTDIR\main-vodka.json"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR\shader-replace"
   RMDir "$INSTDIR\scripts"

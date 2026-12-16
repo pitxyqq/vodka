@@ -7,7 +7,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 // Run the actual event handlers without booting Tauri, making network calls,
 // opening native dialogs, or starting a process. Replace only their host APIs.
-const names = ['drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'updateBusy', 'showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
+const names = ['drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'updateBusy', 'showPreviousVersions', 'showSwitchBuild', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
   'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites', 'saveConfig', 'reportSaveFailure']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
@@ -146,8 +146,46 @@ test('approval pins the selected tag across a concurrent latest check and waits 
   const forward = s.installUpdate()
   await tick()
   assert.equal(s.requests[3].args.version, null)
+  assert.equal(s.requests[3].args.build, 'same')
   s.requests[3].resolve({})
   await forward
+})
+
+test('switching to main VODKA and back asks first and installs the build that was shown', async () => {
+  for (const [installed, main, build, version] of [[null, true, 'main', '0.7.6'], ['0.7.6', false, 'slim', '0.7.6-slim.7']]) {
+    const s = fixture()
+    s.boot = { mainVersion: installed }
+    for (const lock of ['runtimeBusy', 'modsBusy', 'updateInstalling']) {
+      s[lock] = true
+      await s.showSwitchBuild()
+      assert.equal(s.requests.length, 0, lock)
+      s[lock] = false
+    }
+    const ready = s.showSwitchBuild()
+    const dialog = s.dialog
+    dialog.next.click()
+    assert.equal(s.requests[0].command, 'other_build')
+    assert.equal(s.requests[0].args.larpExe, core)
+    s.requests[0].resolve({ latestVersion: version, updateAvailable: main, main })
+    await ready
+    assert.ok(dialog.title.textContent.includes('v' + version))
+    assert.equal(/8 GB graphics cards.*switch back/.test(dialog.status.textContent), main)
+    assert.match(dialog.status.textContent, /saves and shader cache are kept/)
+    dialog.next.click(2)
+    assert.equal(dialog.open, true)
+    dialog.next.click()
+    await tick()
+    assert.equal(s.requests.length, 2)
+    assert.equal(s.requests[1].command, 'install_update')
+    assert.equal(s.requests[1].args.version, null)
+    assert.equal(s.requests[1].args.build, build)
+    s.requests[1].resolve({})
+  }
+  const s = fixture(), failed = s.showSwitchBuild()
+  s.requests[0].reject('offline')
+  await failed
+  assert.equal(s.dialog.status.textContent, 'offline')
+  assert.equal(s.dialog.next.hidden, true)
 })
 
 test('busy or unsaved state stops a previously opened rollback', async () => {

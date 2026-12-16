@@ -104,6 +104,19 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     })
 }
 
+/// Main VODKA's release without its launcher. Theirs has its own settings and
+/// updates from their repository only, so it would leave no way back.
+pub(super) fn game_only(package: Package, version: &str) -> Result<Package> {
+    let Package { mut entries, launcher, vodka } = package;
+    let launcher = launcher.filter(|_| vodka).context("Downloaded VODKA release is missing vodka-launcher.exe")?;
+    let core = &entries.first().context("Downloaded release archive is missing the core executable")?.1;
+    history::verify_version(&parse_semver(version).context("Invalid release version")?, core, &launcher)?;
+    let build = std::str::from_utf8(history::build_stamp(core)?)?.trim_end_matches(';').to_owned();
+    let marker = serde_json::to_vec(&MainBuild { version: version.to_owned(), build })?;
+    entries.push((MAIN_MARKER.into(), marker));
+    Ok(Package { entries, launcher: None, vodka })
+}
+
 include!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../crates/larp-gpu/src/retired_shaders.rs"
@@ -512,6 +525,9 @@ pub(super) fn apply(
         if let Some(alias) = alias {
             journal.retire(&alias)?;
         }
+        if !package.entries.iter().any(|(rel, _)| rel == Path::new(MAIN_MARKER)) {
+            journal.retire(&root.join(MAIN_MARKER))?;
+        }
         journal.retire_shaders(root, &package)?;
         for (file, dest, bytes, running) in launchers {
             journal.replace(dest, file, bytes, running)?;
@@ -685,6 +701,100 @@ mod tests {
             apply(package(), root, Some(&current), |_| Ok(())).unwrap();
             assert_eq!(fs::read(&core).unwrap(), b"new core");
             assert!(!alias.exists());
+        }
+    }
+
+    fn main_release(id: &str, version: [u16; 3]) -> Package {
+        let core = format!("MZ VODKA-BUILD-ID:{id};").into_bytes();
+        let mut launcher = core.clone();
+        for c in "VS_VERSION_INFO\0\0".encode_utf16() {
+            launcher.extend(c.to_le_bytes());
+        }
+        let ms = u32::from(version[0]) << 16 | u32::from(version[1]);
+        let ls = u32::from(version[2]) << 16;
+        for word in [0xfeef04bd, 0x10000, ms, ls, ms, ls] {
+            launcher.extend(word.to_le_bytes());
+        }
+        let mut package = package();
+        package.entries[0].1 = core;
+        package.launcher = Some(launcher);
+        package
+    }
+
+    #[test]
+    fn main_vodka_replaces_the_game_and_leaves_this_launcher_as_the_way_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (current, core) = (root.join("vodka-launcher.exe"), root.join("vodka.exe"));
+        let alias = root.join("larp.exe");
+        let ours: &[u8] = b"MZ VODKA-BUILD-ID:aaaaaaaaaaaa-20261212000000;";
+        fs::write(&current, b"our launcher").unwrap();
+        fs::write(&core, ours).unwrap();
+        fs::hard_link(&core, &alias).unwrap();
+        assert_eq!(main_version(&core), None);
+
+        // A release that is not what it says is refused before anything moves.
+        let release = || main_release("bbbbbbbbbbbb-20261213000000", [0, 7, 6]);
+        assert!(game_only(release(), "0.7.7").is_err());
+        let mut mixed = release();
+        mixed.entries[0].1 = ours.to_vec();
+        assert!(game_only(mixed, "0.7.6").is_err());
+
+        // A failed start puts the previous build back, without a marker.
+        apply(game_only(release(), "0.7.6").unwrap(), root, Some(&current), |_| {
+            assert_eq!(main_version(&core).as_deref(), Some("0.7.6"));
+            bail!("launch failed")
+        })
+        .unwrap_err();
+        assert_eq!(fs::read(&core).unwrap(), ours);
+        assert_eq!(fs::read(&alias).unwrap(), ours);
+        assert!(!root.join(MAIN_MARKER).exists());
+
+        apply(game_only(release(), "0.7.6").unwrap(), root, Some(&current), |target| {
+            assert_eq!(target, current);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(main_version(&core).as_deref(), Some("0.7.6"));
+        assert_eq!(fs::read(&current).unwrap(), b"our launcher");
+        assert!(!alias.exists() && !append_suffix(&current, ".old").exists());
+
+        // The marker speaks for that build only, whatever replaces it.
+        let theirs = fs::read(&core).unwrap();
+        fs::write(&core, ours).unwrap();
+        assert_eq!(main_version(&core), None);
+        fs::write(&core, theirs).unwrap();
+
+        // One of our releases brings back both files and drops the marker.
+        apply(package(), root, Some(&current), |_| Ok(())).unwrap();
+        assert_eq!(main_version(&core), None);
+        assert!(!root.join(MAIN_MARKER).exists());
+        assert_eq!(fs::read(&core).unwrap(), b"new core");
+        assert_eq!(fs::read(&current).unwrap(), b"new launcher");
+    }
+
+    #[test]
+    #[ignore = "Pass a main VODKA release ZIP and its version via VODKA_TEST_MAIN_ZIP and VODKA_TEST_MAIN_VERSION"]
+    fn verify_downloaded_main_release() {
+        let version = std::env::var("VODKA_TEST_MAIN_VERSION").unwrap();
+        let open = || File::open(std::env::var_os("VODKA_TEST_MAIN_ZIP").unwrap()).unwrap();
+        assert!(!shader_inventory(open()).unwrap().is_empty());
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (current, core) = (root.join("vodka-launcher.exe"), root.join("vodka.exe"));
+        fs::write(&current, b"our launcher").unwrap();
+        fs::write(&core, b"our core").unwrap();
+        let package = game_only(unpack(open(), None).unwrap(), &version).unwrap();
+        apply(package, root, Some(&current), |_| Ok(())).unwrap();
+        assert_eq!(main_version(&core), Some(version));
+        assert_eq!(fs::read(&current).unwrap(), b"our launcher");
+        // And back, with one of this fork's ZIPs.
+        if let Some(ours) = std::env::var_os("VODKA_TEST_RELEASE_ZIP") {
+            apply(unpack(File::open(ours).unwrap(), None).unwrap(), root, Some(&current), |_| Ok(())).unwrap();
+            assert_eq!(main_version(&core), None);
+            let (core, launcher) = (fs::read(&core).unwrap(), fs::read(&current).unwrap());
+            assert_eq!(history::build_stamp(&core).unwrap(), history::build_stamp(&launcher).unwrap());
+            assert!(!root.join(MAIN_MARKER).exists());
         }
     }
 

@@ -21,7 +21,7 @@ pub(crate) mod shaders;
 mod sources;
 pub(crate) use crate::platform::checks::*;
 pub(crate) use shaders::{
-    audit_shader_replace, release_shader_name, resolve_shader_replace_dir,
+    audit_shader_replace, main_pack, release_shader_name, resolve_shader_replace_dir,
 };
 pub(crate) use sources::{SaveSource, find_saves};
 include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
@@ -296,6 +296,9 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let dir = root.join("shader-replace");
     let repair = restore_promoted_sidecars(config, &dir);
     let mut check = shaders::check_shader_replace(config, root);
+    if shaders::main_pack(config, &dir).is_some() {
+        return check;
+    }
     if !dir.is_dir() || check.fix.is_some() || dir.join(".vodka-build").is_dir() {
         return check;
     }

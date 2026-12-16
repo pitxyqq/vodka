@@ -24,6 +24,33 @@ pub use history::previous_releases;
 /// vodka-slim: this fork's own releases. Upstream's would replace it.
 pub const REPO: &str = "pitxyqq/vodka-slim";
 
+/// vodka-slim: upstream, whose game build can be installed on request. This
+/// launcher stays in place then, as the way back (see [`install::game_only`]).
+pub const MAIN_REPO: &str = "skuza-oss/vodka";
+
+/// Written beside a `vodka.exe` that came from [`MAIN_REPO`].
+const MAIN_MARKER: &str = "main-vodka.json";
+
+#[derive(Serialize, Deserialize)]
+struct MainBuild {
+    version: String,
+    build: String,
+}
+
+/// The version of main VODKA that `core` is, or `None` for this fork's build.
+/// The marker names the build it describes, so one left behind by an installer
+/// or a copied vodka.exe says nothing about another file.
+pub fn main_version(core: &Path) -> Option<String> {
+    if !core.is_absolute() {
+        return None;
+    }
+    let mut text = String::new();
+    File::open(core.with_file_name(MAIN_MARKER)).ok()?.take(4096).read_to_string(&mut text).ok()?;
+    let marker: MainBuild = serde_json::from_str(&text).ok()?;
+    let version = parse_semver(&marker.version)?;
+    (version.pre.is_empty() && installed_build_id(core)? == marker.build).then_some(marker.version)
+}
+
 /// Upstream's mirror carries upstream's builds only, so this fork never falls
 /// back to it: a failed GitHub check stays a failed check.
 const USE_MIRROR: bool = false;
@@ -50,13 +77,15 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     GitHub,
+    /// Upstream's own releases, only when main VODKA is asked for.
+    Main,
     Mirror,
 }
 
 impl Source {
     fn name(self) -> &'static str {
         match self {
-            Source::GitHub => "GitHub",
+            Source::GitHub | Source::Main => "GitHub",
             Source::Mirror => "git.gtahub.st",
         }
     }
@@ -64,6 +93,7 @@ impl Source {
     fn api(self) -> &'static str {
         match self {
             Source::GitHub => "https://api.github.com/repos/pitxyqq/vodka-slim/releases",
+            Source::Main => "https://api.github.com/repos/skuza-oss/vodka/releases",
             Source::Mirror => "https://git.gtahub.st/api/v1/repos/skuza/vodka/releases",
         }
     }
@@ -71,6 +101,7 @@ impl Source {
     fn page(self) -> String {
         match self {
             Source::GitHub => format!("https://github.com/{REPO}/releases"),
+            Source::Main => format!("https://github.com/{MAIN_REPO}/releases"),
             Source::Mirror => "https://git.gtahub.st/skuza/vodka/releases".to_owned(),
         }
     }
@@ -96,6 +127,8 @@ pub struct UpdateInfo {
     pub checksums_url: Option<String>,
     /// Which release host this came from ("GitHub" or "git.gtahub.st").
     pub source: String,
+    /// Main VODKA's game build rather than a vodka-slim release.
+    pub main: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -307,8 +340,26 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// The latest release of the build that is installed: main VODKA's for someone
+/// who switched to it, this fork's otherwise.
+pub fn check(core: &Path) -> Result<UpdateInfo> {
+    match main_version(core) {
+        Some(installed) => check_main(Some(&installed)),
+        None => check_fork(),
+    }
+}
+
+/// The release a switch to the other build would install.
+pub fn other_build(core: &Path) -> Result<UpdateInfo> {
+    if main_version(core).is_some() { check_fork() } else { check_main(None) }
+}
+
+fn check_main(installed: Option<&str>) -> Result<UpdateInfo> {
+    history::newest_main(installed).context("Could not check for updates")
+}
+
 /// The latest release, from GitHub or, when GitHub fails, from the mirror.
-pub fn check() -> Result<UpdateInfo> {
+fn check_fork() -> Result<UpdateInfo> {
     match check_source(Source::GitHub) {
         Ok(info) => Ok(info),
         Err(github) if !USE_MIRROR => Err(github).context("Could not check for updates"),
@@ -751,17 +802,57 @@ impl UpdateTarget<'_> {
     }
 }
 
+/// Which build an install without a tag takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Build {
+    /// The one that is installed.
+    #[default]
+    Same,
+    Slim,
+    Main,
+}
+
+impl Build {
+    /// Whether to install main VODKA, and whether that changes the build.
+    fn resolve(self, on_main: bool) -> (bool, bool) {
+        let main = match self {
+            Build::Same => on_main,
+            Build::Slim => false,
+            Build::Main => true,
+        };
+        (main, main != on_main)
+    }
+}
+
 /// Resolve the selected tag again. Only the official release hosts determine what to install.
-pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, version: Option<&str>) -> Result<UpdateInfo> {
+pub fn install_and_restart(
+    app: &AppHandle,
+    base: &Path,
+    core_exe: &Path,
+    version: Option<&str>,
+    build: Build,
+) -> Result<UpdateInfo> {
+    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
+    let installed_main = if core_exe.as_os_str().is_empty() {
+        main_version(&current_exe.with_file_name("vodka.exe"))
+    } else {
+        main_version(core_exe)
+    };
+    // A tag always names one of this fork's releases.
+    let (main, switching) = match version {
+        Some(_) => (false, true),
+        None => build.resolve(installed_main.is_some()),
+    };
     let mut info = match version {
         Some(tag) => history::rollback(tag)?,
-        None => check()?,
+        None if main => check_main(installed_main.as_deref())?,
+        None => check_fork()?,
     };
-    if version.is_none() && !info.update_available {
+    if !switching && !info.update_available {
         bail!("VODKA v{} is already up to date", info.current_version);
     }
 
-    let current_exe = std::env::current_exe().context("Locating current launcher executable")?;
     let target = UpdateTarget {
         base,
         current: &current_exe,
@@ -775,7 +866,11 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         let temp = download_verified_zip(app, &client, info, &install_dir)?;
         let shaders = shader_inventory(temp.reopen()?)?;
         let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        Ok((install::unpack(archive, version)?, shaders))
+        let mut package = install::unpack(archive, version)?;
+        if main {
+            package = install::game_only(package, &info.latest_version)?;
+        }
+        Ok((package, shaders))
     };
     let (package, shaders) = match download(&info) {
         Ok(package) => package,

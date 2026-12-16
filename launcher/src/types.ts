@@ -138,6 +138,8 @@ export interface Bootstrap {
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
   firstRun: boolean
   appVersion: string
+  /** The version of main VODKA, when its game build is installed. */
+  mainVersion?: string | null
   systemLanguage: string | null
   config: Config
   configPath: string
@@ -158,6 +160,8 @@ export interface UpdateInfo {
   assetSize: number | null
   checksumsUrl: string | null
   source?: string
+  /** Main VODKA's game build rather than a vodka-slim release. */
+  main?: boolean
 }
 
 export interface UpdateProgress {

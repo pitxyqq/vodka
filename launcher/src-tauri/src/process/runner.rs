@@ -7,6 +7,10 @@ pub(super) fn warn_foreign_shaders(config: &Config, root: &Path, output: &mut Ou
     let Some(dir) = crate::pcsetup::resolve_shader_replace_dir(config, root) else {
         return;
     };
+    if let Some(version) = crate::pcsetup::main_pack(config, &dir) {
+        output.note(format!("Game build: main VODKA v{version}."));
+        return;
+    }
     let audit = crate::pcsetup::audit_shader_replace(&dir);
     if audit.foreign_files.is_empty() {
         return;

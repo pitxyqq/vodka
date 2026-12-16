@@ -35,13 +35,14 @@ function updateMenu(): string {
   return `<button type="button" class="rail-update-btn" id="rail-update-btn" popovertarget="update-menu"
       aria-label="${tx('VODKA version')}"></button>
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('VODKA update')}">
-      <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
+      <p>${state.boot.mainVersion ? tx('Main VODKA v{0}', state.boot.mainVersion) : tx('Installed v{0}', state.boot.appVersion)}</p>
       ${state.boot.platform?.updateMode === 'manual' ? `
       <p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>
       <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
       <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
       <button type="button" data-action="previous-versions" id="menu-versions">${icons.revert}${tx('Other versions')}</button>
+      <button type="button" data-action="switch-build" id="menu-switch">${icons.refresh}${tx(state.boot.mainVersion ? 'Back to vodka-slim' : 'Try main VODKA')}</button>
       <p role="status" id="update-result" hidden></p>`}
     </div>`
 }
@@ -51,7 +52,7 @@ function drawUpdateUi(): void {
   if (close) close.disabled = updateLocksClose()
   const info = state.updateInfo
   const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
-  const version = state.boot.appVersion
+  const version = state.boot.mainVersion ?? state.boot.appVersion
   const rail = el<HTMLButtonElement>('rail-update-btn')
   if (rail) {
     rail.disabled = state.updateInstalling
@@ -60,7 +61,7 @@ function drawUpdateUi(): void {
       : available ? t('Update v{0}', available.latestVersion) : t('Updates')
     rail.innerHTML = `<bdi dir="ltr" class="rail-update-ver">v${esc(version)}</bdi><span class="rail-update-label">${esc(label)}</span>
       ${available ? `<span class="compact-update">${icons.download}<bdi dir="ltr">v${esc(available.latestVersion)}</bdi></span>` : ''}`
-    rail.title = `VODKA v${version} · ${available ? t('Update v{0}', available.latestVersion) : label}`
+    rail.title = `${state.boot.mainVersion ? t('Main VODKA v{0}', version) : `VODKA v${version}`} · ${available ? t('Update v{0}', available.latestVersion) : label}`
     rail.setAttribute('aria-label', rail.title)
   }
   const review = el<HTMLButtonElement>('menu-update')
@@ -73,6 +74,8 @@ function drawUpdateUi(): void {
   if (check) check.setAttribute('aria-disabled', String(state.updateChecking || state.updateInstalling))
   const versions = el<HTMLButtonElement>('menu-versions')
   if (versions) versions.disabled = updateBusy()
+  const other = el<HTMLButtonElement>('menu-switch')
+  if (other) other.disabled = updateBusy()
   const progress = el('update-progress')
   if (progress) {
     progress.hidden = !state.updateInstalling
@@ -140,7 +143,7 @@ async function checkForUpdates(manual: boolean): Promise<void> {
   if (manual) showCheckResult(t('Checking…'), false, true)
   drawUpdateUi()
   try {
-    const info = await invoke<UpdateInfo>('check_update')
+    const info = await invoke<UpdateInfo>('check_update', { larpExe: state.config.paths.larpExe })
     state.updateInfo = info
     if (!state.dismissedVersion) {
       try { state.dismissedVersion = localStorage.getItem(laterKey) ?? '' } catch { /* session only */ }
@@ -278,7 +281,54 @@ async function showPreviousVersions(): Promise<void> {
   }
 }
 
-async function installUpdate(version?: string): Promise<void> {
+// Switch between vodka-slim and main VODKA's game build. This launcher stays
+// installed with either, so the same button is the way back.
+async function showSwitchBuild(): Promise<void> {
+  if (state.boot?.platform?.updateMode === 'manual') return
+  if (updateBusy() || document.querySelector('dialog.version-picker')) return
+  const back = !!state.boot.mainVersion
+  const dialog = document.createElement('dialog')
+  dialog.className = 'version-picker'
+  dialog.setAttribute('aria-labelledby', 'version-title')
+  dialog.innerHTML = `
+    <h2 id="version-title">${tx(back ? 'Back to vodka-slim' : 'Try main VODKA')}</h2>
+    <p role="status">${tx('Loading versions…')}</p>
+    <div class="version-actions">
+      <button class="btn" type="button" autofocus>${tx('Cancel')}</button>
+      <button class="btn primary" type="button" hidden disabled>${tx('Install and restart')}</button>
+    </div>`
+  const title = dialog.querySelector('h2')!
+  const status = dialog.querySelector('p')!
+  const [cancel, next] = dialog.querySelectorAll('button')
+  dialog.onkeydown = guardRepeat
+  cancel.onclick = () => dialog.close()
+  dialog.onclose = () => dialog.remove()
+  document.querySelector('#app')!.append(dialog)
+  dialog.showModal()
+  try {
+    const info = await invoke<UpdateInfo>('other_build', { larpExe: state.config.paths.larpExe })
+    if (!dialog.open) return
+    // The files on disk decide, should they have changed since the start.
+    title.textContent = t(info.main ? 'Switch to main VODKA v{0}?' : 'Switch back to vodka-slim v{0}?', info.latestVersion)
+    status.textContent = [
+      ...(info.main ? [
+        t("This installs the full game build from the main VODKA project. It does not have vodka-slim's fixes for 8 GB graphics cards."),
+        t('This launcher stays, so you can switch back at any time.'),
+      ] : []),
+      t('Your settings, saves and shader cache are kept.'),
+    ].join(' ')
+    next.hidden = next.disabled = false
+    next.onclick = event => {
+      if (!dialog.open || event.detail > 1) return
+      dialog.close()
+      void installUpdate(undefined, info.main ? 'main' : 'slim')
+    }
+  } catch (error) {
+    status.textContent = backendText(String(error))
+  }
+}
+
+async function installUpdate(version?: string, build: 'same' | 'main' | 'slim' = 'same'): Promise<void> {
   if (state.boot?.platform?.updateMode === 'manual') return
   if (state.updateInstalling) return
   if (state.modsBusy || state.setupBusy) {
@@ -298,7 +348,7 @@ async function installUpdate(version?: string): Promise<void> {
   views.updateChrome()
   try {
     await flushPendingWrites()
-    await invoke<UpdateInfo>('install_update', { larpExe: state.config.paths.larpExe, version: version ?? null })
+    await invoke<UpdateInfo>('install_update', { larpExe: state.config.paths.larpExe, version: version ?? null, build })
   } catch (error) {
     setUpdateEditingLocked(false)
     state.updateProgress = undefined
@@ -307,4 +357,4 @@ async function installUpdate(version?: string): Promise<void> {
   }
 }
 
-export { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showUpdate, updateLocksClose, updateMenu }
+export { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, showPreviousVersions, showSwitchBuild, showUpdate, updateLocksClose, updateMenu }

@@ -44,7 +44,7 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
 fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
     let client = http_client(Duration::from_secs(20))?;
     let mut request = client.get(format!("{}{suffix}", source.api()));
-    if source == Source::GitHub {
+    if source != Source::Mirror {
         request = request
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
@@ -73,7 +73,7 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
 fn any_info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
-        !release.draft && stable(tag).is_some(),
+        !release.draft && stable(tag).is_some_and(|v| source != Source::Main || v.pre.is_empty()),
         "Expected a stable release"
     );
     if let Some(expected) = requested {
@@ -125,6 +125,7 @@ fn any_info(source: Source, release: GitHubRelease, requested: Option<&str>) -> 
         asset_size: Some(zip.size),
         checksums_url: Some(sums.browser_download_url.clone()),
         source: source.name().to_owned(),
+        main: source == Source::Main,
     })
 }
 
@@ -137,6 +138,24 @@ pub(super) fn release(source: Source, tag: &str) -> Result<UpdateInfo> {
 pub(super) fn newest(source: Source) -> Result<UpdateInfo> {
     pick(source, fetch(source, list_suffix(source))?, CURRENT_VERSION)
         .context("No release with a download was found")
+}
+
+/// Main VODKA's newest full release, next to the `installed` one of theirs.
+pub(super) fn newest_main(installed: Option<&str>) -> Result<UpdateInfo> {
+    pick_main(fetch(Source::Main, list_suffix(Source::Main))?, installed)
+        .context("No release with a download was found")
+}
+
+fn pick_main(releases: Vec<GitHubRelease>, installed: Option<&str>) -> Option<UpdateInfo> {
+    let mut newest = releases
+        .into_iter()
+        .filter_map(|r| info(Source::Main, r, None).ok())
+        .max_by_key(|i| parse_semver(&i.latest_version))?;
+    newest.update_available = installed.is_none_or(|v| is_newer(v, &newest.latest_version));
+    if let Some(version) = installed {
+        newest.current_version = version.to_owned();
+    }
+    Some(newest)
 }
 
 /// The newest full release. An installed version newer than that is a test
@@ -183,7 +202,7 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
 
 fn list_suffix(source: Source) -> &'static str {
     match source {
-        Source::GitHub => "?per_page=100",
+        Source::GitHub | Source::Main => "?per_page=100",
         Source::Mirror => "?limit=100",
     }
 }
@@ -238,7 +257,11 @@ pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
-    let version = rollback_version(tag)?;
+    verify_version(&rollback_version(tag)?, core, launcher).with_context(|| format!("Checking {tag}"))
+}
+
+/// The launcher and the runner are one build, of this version.
+pub(super) fn verify_version(version: &SemVer, core: &[u8], launcher: &[u8]) -> Result<()> {
     ensure!(
         build_stamp(core)? == build_stamp(launcher)?,
         "Launcher and runner builds do not match"
@@ -257,7 +280,10 @@ pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()>
         launcher.iter().enumerate().any(|(i, byte)| *byte == 0xbd
             && launcher[..i].ends_with(key)
             && launcher[i..].starts_with(&fixed)),
-        "Downloaded launcher does not report version {tag}"
+        "Downloaded launcher does not report version {}.{}.{}",
+        version.major,
+        version.minor,
+        version.patch
     );
     Ok(())
 }
@@ -353,6 +379,31 @@ mod tests {
     }
 
     #[test]
+    fn main_vodka_comes_from_upstream_and_only_as_a_full_release() {
+        let source = Source::Main;
+        assert_eq!(source.api(), format!("https://api.github.com/repos/{MAIN_REPO}/releases"));
+        let list = || -> Vec<_> {
+            let mut list: Vec<_> = ["v0.7.6", "v0.7.10", "v0.7.9", "v0.8.0"].map(|tag| fixture(source, tag)).into();
+            list[3].prerelease = true;
+            list
+        };
+        // Not on it yet: the newest is on offer even below this launcher's version.
+        let first = pick_main(vec![fixture(source, "v0.5.0")], None).unwrap();
+        assert!(first.update_available && first.main);
+        assert_eq!(first.current_version, CURRENT_VERSION);
+        // On it: compared with their installed version, not with this launcher.
+        let update = pick_main(list(), Some("0.7.6")).unwrap();
+        assert!(update.update_available);
+        assert_eq!((update.current_version.as_str(), update.latest_version.as_str()), ("0.7.6", "0.7.10"));
+        assert!(!pick_main(list(), Some("0.7.10")).unwrap().update_available);
+        assert!(pick_main(Vec::new(), None).is_none());
+        // Neither repository's releases pass as the other's.
+        assert!(pick_main(vec![fixture(source, "v0.7.6-slim.1")], None).is_none());
+        assert!(pick_main(vec![fixture(Source::GitHub, "v0.7.6")], None).is_none());
+        assert!(pick(Source::GitHub, list(), "0.7.6").is_none());
+    }
+
+    #[test]
     fn updates_only_ever_come_from_this_fork() {
         assert!(!USE_MIRROR);
         assert_eq!(Source::GitHub.api(), format!("https://api.github.com/repos/{REPO}/releases"));
@@ -440,6 +491,8 @@ mod tests {
     #[test]
     #[ignore = "Live read-only request to both release hosts"]
     fn official_history_and_mirror_tags_are_usable() {
+        let main = newest_main(None).unwrap();
+        println!("main VODKA: v{} from {}", main.latest_version, main.asset_url.unwrap());
         for source in [Source::GitHub] {
             let offered = newest(source).unwrap();
             println!("{source:?}: v{} would be offered {}", CURRENT_VERSION, offered.latest_version);

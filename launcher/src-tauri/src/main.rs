@@ -70,6 +70,8 @@ struct Bootstrap {
     platform: platform::Capabilities,
     first_run: bool,
     app_version: String,
+    /// The version of main VODKA, when its game build is installed.
+    main_version: Option<String>,
     system_language: Option<String>,
     config: Config,
     config_path: PathBuf,
@@ -113,6 +115,7 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
         app_version: updater::CURRENT_VERSION.to_owned(),
+        main_version: updater::main_version(&config.paths.larp_exe),
         system_language: config::system_language(),
         config,
         config_path,
@@ -463,9 +466,18 @@ async fn import_runtime(
 }
 
 #[tauri::command]
-async fn check_update() -> Reply<updater::UpdateInfo> {
+async fn check_update(larp_exe: PathBuf) -> Reply<updater::UpdateInfo> {
     platform::authorize_update()?;
-    async_runtime::spawn_blocking(|| reply(updater::check()))
+    async_runtime::spawn_blocking(move || reply(updater::check(&larp_exe)))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+/// vodka-slim: what switching to main VODKA, or back from it, would install.
+#[tauri::command]
+async fn other_build(larp_exe: PathBuf) -> Reply<updater::UpdateInfo> {
+    platform::authorize_update()?;
+    async_runtime::spawn_blocking(move || reply(updater::other_build(&larp_exe)))
         .await
         .map_err(|error| error.to_string())?
 }
@@ -484,12 +496,13 @@ async fn install_update(
     state: State<'_, Launcher>,
     larp_exe: PathBuf,
     version: Option<String>,
+    build: updater::Build,
 ) -> Reply<updater::UpdateInfo> {
     platform::authorize_update()?;
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         reply(freeze_for_update(&state, || {
-            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref())
+            updater::install_and_restart(&app, &state.base, &larp_exe, version.as_deref(), build)
         }))
     })
     .await
@@ -726,6 +739,7 @@ fn main() {
             install_runtimes,
             import_runtime,
             check_update,
+            other_build,
             previous_releases,
             install_update,
             open_logs,
