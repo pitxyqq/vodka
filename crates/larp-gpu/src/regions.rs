@@ -2277,6 +2277,84 @@ mod tests {
     }
 
     #[test]
+    fn reserved_keeps_snapshots_current() {
+        // Only the child running this test alone may populate the global tables.
+        let args = [
+            "--exact",
+            "regions::tests::reserved_keeps_snapshots_current",
+            "--nocapture",
+        ];
+        if !std::env::args_os()
+            .skip(1)
+            .eq(args.map(std::ffi::OsString::from))
+        {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(args)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let exec = RangeSnapshot::<HEAP_INLINE>::new();
+        let heap = RangeSnapshot::<HEAP_INLINE>::new();
+        let versions = || {
+            (
+                EXEC_READ_FAST.seq.load(Relaxed),
+                GRAPHICS_HEAP_FAST.seq.load(Relaxed),
+            )
+        };
+        for (base, len, flags, protect) in [
+            (18, 2, GRAPHICS_HEAP, 4),
+            (2, 4, 0, GPU_EXECUTE_READ), // miss below the first reservation
+            (6, 2, 0, 4),                // disjoint hit, neither summary changes
+            (8, 4, GRAPHICS_HEAP, 4),
+            (12, 2, GRAPHICS_HEAP, 4), // adjacent
+            (14, 4, GRAPHICS_HEAP, 4), // bridge both runs
+            (14, 4, 0, 4),
+            (14, 4, GRAPHICS_HEAP, 4),
+            (2, 4, 0, 4),
+            (2, 4, 0, GPU_EXECUTE_READ),
+            (3, 1, 0, 4), // shadow execute-read, forcing fallback
+            (2, 4, 0, 4), // leave fallback
+            (2, 4, 0, GPU_EXECUTE_READ),
+        ] {
+            let before = versions();
+            reserved(base, len, 0, flags, protect, false);
+            {
+                let table = REGIONS.read().unwrap();
+                if base == 6 {
+                    assert_eq!(table.gap, 8..18);
+                    assert_eq!(versions(), before);
+                }
+                publish_exec_read(&exec, &table);
+                publish_graphics_heap(&heap, &table);
+            }
+            // Compare the actual snapshots too: a permanent fallback could
+            // otherwise return the right answers through the slow path.
+            assert_eq!(EXEC_READ_FAST.copy_u64(), exec.copy_u64());
+            assert_eq!(GRAPHICS_HEAP_FAST.copy_u64(), heap.copy_u64());
+            assert_eq!(graphics_heap(), heap.copy_u64().unwrap());
+            let ranges = with_flags(GRAPHICS_HEAP);
+            for at in 0..=20 {
+                for end in at..=21 {
+                    let slow = in_execute_read_slow(&REGIONS.read().unwrap(), at, end.max(at + 1));
+                    assert_eq!(in_execute_read(at, end - at), slow);
+                    let covered =
+                        (at..end).all(|p| ranges.iter().any(|&(b, n)| b <= p && p < b + n));
+                    assert_eq!(in_graphics_heap(at, end), covered);
+                }
+            }
+        }
+        assert!(EXEC_READ_FAST.copy_u64().is_none());
+    }
+
+    #[test]
     fn exec_read_and_graphics_heap_snapshots_match_slow_path() {
         let make_region = |base: usize, len: usize, flags: u64, protect: u32| Region {
             base,
