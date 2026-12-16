@@ -1,6 +1,6 @@
 VODKA tuned for 8 GB graphics cards: lower VRAM use, with nearby detail kept first. Based on upstream v0.7.6.
 
-> **This is a test build.** It passes the automated tests but has not been measured in the game yet. Please [report how it runs](https://github.com/pitxyqq/vodka-slim/issues/new/choose), good or bad.
+> **This is a test build.** Switching builds was tested with the real release files, but not yet by clicking through the finished launcher or playing after a switch. Please [report how it runs](https://github.com/pitxyqq/vodka-slim/issues/new/choose), good or bad.
 
 ## Download
 
@@ -11,17 +11,15 @@ On first start, choose your game folder and install the recommended files under 
 
 ## What's new
 
-This update is about **long sessions that slow down**. In two sessions on an RTX 5060 8 GB, the game ran at about 29 fps while the card was under its memory budget, and at 19 to 23 fps once it was more than 200 MB past it. The graphics driver's own memory keeps growing while you play, and nothing made room for it.
+**You can try main VODKA from this launcher, and come back.** Click the version number, or open **Settings → Game & Paths**, and choose **Try main VODKA**.
 
-- **Streaming follows your card.** On cards under 10 GB, the streaming budgets step down while the card stays past its memory budget, and come back when there is room. The game gives up what it ranks lowest first, so distant textures may look softer when memory is tight. `LARP_STREAM_FIT=0` turns this off.
-- **Less empty video memory.** Memory is reserved in smaller blocks, and idle geometry and ray tracing memory goes back sooner.
-- **Steadier frame pacing** and less waiting between threads.
-- **Small fixes** for mod loading, the mouse wheel, frame generation and the log.
-- **Launcher:** updates now renew `larp.exe` for clip recorders such as Medal, and Windows' list of apps shows the right version.
+- It installs the latest full release from [skuza-oss/vodka](https://github.com/skuza-oss/vodka), checked against its published checksum. If the install fails, your previous build is put back.
+- The vodka-slim launcher stays, and the button becomes **Back to vodka-slim**.
+- While main VODKA is installed, the launcher offers its updates. vodka-slim's come back when you switch back.
+- Settings, saves, mods and the shader cache are not deleted. The first start after a switch can take a few minutes to prepare shaders.
+- Main VODKA does not have vodka-slim's fixes for 8 GB cards.
 
-The first start prepares pipelines again and can take a few minutes. Translated shaders are kept.
-
-14 changes come from open upstream pull requests. [The README](https://github.com/pitxyqq/vodka-slim#whats-different) lists each one with its author's pull request.
+vodka-slim stays the default. The game code is the same as in [v0.7.6-slim.6](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.6), which is about long sessions that slow down.
 
 ## Check the download
 

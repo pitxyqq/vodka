@@ -75,6 +75,13 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
 
 <details>
+<summary>Added in v0.7.6-slim.7</summary>
+
+- **Launcher: try main VODKA and come back.** **Try main VODKA** installs upstream's latest full game build, and **Back to vodka-slim** undoes it. The game code is the same as in v0.7.6-slim.6.
+
+</details>
+
+<details>
 <summary>Added in v0.7.6-slim.6, with every pull request</summary>
 
 This update is about long sessions. In two sessions on an RTX 5060 8 GB, the game ran at about 29 fps while the card was under its memory budget, and at 19 to 23 fps once it was more than 200 MB past it, with a similar number of draws. The driver's own memory grew from 0.9 to 1.65 GB in 90 minutes, and nothing made room for it. These changes have not been measured in a play session yet.
