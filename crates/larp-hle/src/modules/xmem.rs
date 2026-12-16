@@ -267,6 +267,7 @@ pub extern "system" fn XMemVirtualAlloc(
         && size != 0
         && size <= slots::MOST
         && flags & ADDRESS_32BIT == 0
+        && slots::on()
     {
         match slots::alloc(size, kind, (asked_kind, flags, asked_protect), protect) {
             Ok(Some(at)) => return at,
@@ -373,6 +374,11 @@ pub(crate) fn title_freed(done: bool) {
 /// `super::memfree`) has its pages decommitted and its place handed out
 /// again. Every 30 seconds a line in the log says how many blocks were
 /// handed out and given back and how long a request took.
+///
+/// `LARP_XMEM_SMALL_ARENA=0` turns this off: each block is a reservation of
+/// its own again and the line is not written. The title's `VirtualFree`
+/// still passes through `super::memfree`, which then hands every call to
+/// the host.
 mod slots {
     use std::collections::HashMap;
     use std::ffi::c_void;
@@ -416,6 +422,28 @@ mod slots {
     static BOUNDS: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
     /// Whether an arena could not be reserved (said once).
     static FULL: AtomicBool = AtomicBool::new(false);
+
+    /// The words `LARP_XMEM_SMALL_ARENA` takes.
+    pub(super) const WORDS: [&str; 8] = ["0", "off", "false", "no", "1", "on", "true", "yes"];
+
+    /// Whether small blocks take places in arenas: yes unless
+    /// `LARP_XMEM_SMALL_ARENA` is an off word. Read once.
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = on_for(larp_core::switch::word("LARP_XMEM_SMALL_ARENA", &WORDS));
+            if !on {
+                tracing::info!("xmem small blocks: arenas off (LARP_XMEM_SMALL_ARENA), each block is a reservation of its own");
+            }
+            on
+        })
+    }
+
+    /// [`on`] for the word the variable holds, `None` when it is unset,
+    /// empty or no switch word.
+    pub(super) fn on_for(word: Option<&str>) -> bool {
+        !matches!(word, Some("0" | "off" | "false" | "no"))
+    }
 
     const HANDED: usize = 0;
     const RETURNED: usize = 1;
@@ -522,6 +550,9 @@ mod slots {
     /// A call of `XMemVirtualAlloc` that took no place here, begun at
     /// `started`: its time, for the line in the log.
     pub(super) fn other(started: Instant) {
+        if !on() {
+            return;
+        }
         let ns = started.elapsed().as_nanos() as u64;
         add(OTHER_N, 1);
         add(OTHER_NS, ns);
@@ -2619,6 +2650,10 @@ mod small_block_tests {
 
     #[test]
     fn the_title_s_small_request_is_served_from_an_arena() {
+        // Run with the switch off, the request keeps a reservation of its own.
+        if !slots::on() {
+            return;
+        }
         let at = XMemVirtualAlloc(std::ptr::null_mut(), 0x1000, PAGES_2M | KIND, 0x283, 0x2004 | 5 << 20) as usize;
         assert_ne!(at, 0);
         assert_eq!(at % STEP, 0);
@@ -2626,6 +2661,21 @@ mod small_block_tests {
         unsafe { (at as *mut u8).write(9) };
         // The title's release, as `memfree` passes it on.
         assert_eq!(title_free(at, 0, MEM_RELEASE), Some(1));
+    }
+
+    #[test]
+    fn the_switch_turns_the_arenas_off_only_for_an_off_word() {
+        use std::ffi::OsStr;
+        let said = |value: &str| larp_core::switch::word_in("LARP_XMEM_SMALL_ARENA", Some(OsStr::new(value)), &slots::WORDS);
+        assert!(slots::on_for(None));
+        assert!(slots::on_for(said("")));
+        assert!(slots::on_for(said("1")));
+        assert!(slots::on_for(said("yes")));
+        assert!(slots::on_for(said("maybe")));
+        assert!(!slots::on_for(said("0")));
+        assert!(!slots::on_for(said(" OFF ")));
+        assert!(!slots::on_for(said("false")));
+        assert!(!slots::on_for(said("no")));
     }
 
     #[test]
