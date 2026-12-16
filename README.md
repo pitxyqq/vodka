@@ -75,9 +75,10 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
 
 <details>
-<summary>Added in v0.7.6-slim.7</summary>
+<summary>Added in v0.7.6-slim.7 and slim.8</summary>
 
 - **Launcher: try main VODKA and come back.** **Try main VODKA** installs upstream's latest full game build, and **Back to vodka-slim** undoes it. The game code is the same as in v0.7.6-slim.6.
+- **Launcher: news from both builds** (slim.8). The update check also looks at the build you are not using, and says so once when it has a newer release.
 
 </details>
 
