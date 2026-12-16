@@ -4294,6 +4294,19 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Fast path for [`Self::reset`] when `self` was just swapped in from the
+    /// already-cleared `SPARE_STATES` pool (`list::take_payload`).
+    pub(crate) fn reset_clean(&mut self, pipeline: This) {
+        debug_assert!(
+            self.dynamic.is_empty()
+                && self.held.is_empty()
+                && self.host_pipeline == 0
+                && self.part == 0
+                && !self.tables_gone
+        );
+        self.pipeline = pipeline as usize;
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -14431,6 +14444,17 @@ mod promoted_stage_cache_tests {
         assert!(state.srv_pad_gpu_cache.is_empty());
         assert!(state.fed_pad_gpu_cache.is_empty());
         assert_eq!(state.fed_held, (0, 0));
+    }
+
+    #[test]
+    fn reset_clean_sets_pipeline_on_cleared_state_without_reclear() {
+        let mut state = State::default();
+        state.set_quad_mask(0x55);
+        state.clear();
+        let fake_pso = 0x1234_5678usize as This;
+        state.reset_clean(fake_pso);
+        assert_eq!(state.pipeline, fake_pso as usize);
+        assert!(state.quad_mask.is_none());
     }
 
     #[test]
