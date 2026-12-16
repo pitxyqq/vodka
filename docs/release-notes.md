@@ -5,13 +5,13 @@ VODKA tuned for 8 GB graphics cards: lower VRAM use, with nearby detail kept fir
 ## Download
 
 - **`vodka-slim-setup.exe`**: the installer. It needs no administrator rights and installs beside upstream VODKA, not over it.
-- **`vodka-win64.zip`**: the same build without an installer. Extract all of it to a new folder and run `vodka-launcher.exe`.
-- **`install-vodka-slim.cmd`**: downloads the source and builds it on your PC. It needs Git, Rust and the Visual Studio C++ tools.
+- **`vodka-win64.zip`**: the same build without an installer. Extract all of it to a new folder and run `vodka-launcher.exe`, or `play-without-launcher.cmd` if you don't want the launcher.
 
 On first start, choose your game folder and install the recommended files under **Runtimes**. You need your own copy of the game: no game files are included. If upstream VODKA is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Runtimes are installed separately.
 
 ## What's new
 
+- `play-without-launcher.cmd` starts the game without the launcher. It shares the launcher's saves and game folder.
 - Empty video memory is released when the card gets near its limit, not only once it is past it.
 - Geometry no longer keeps mostly empty 64 MB blocks of video memory alive.
 - Middle-distance textures keep their detail longer. Far textures are reduced first.

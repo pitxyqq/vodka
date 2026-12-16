@@ -46,12 +46,6 @@ jobs:
           if ($LASTEXITCODE) { throw "NSIS install failed: $LASTEXITCODE" }
       - name: Build and package
         run: .\scripts\build-release.ps1
-      - name: Add the build-it-yourself script
-        run: |
-          Copy-Item install-vodka-slim.cmd dist\
-          $hash = (Get-FileHash dist\install-vodka-slim.cmd -Algorithm SHA256).Hash.ToLowerInvariant()
-          Add-Content dist\SHA256SUMS.txt "$hash  install-vodka-slim.cmd" -Encoding ascii
-          Get-Content dist\SHA256SUMS.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release
@@ -59,7 +53,6 @@ jobs:
           path: |
             dist/vodka-slim-setup.exe
             dist/vodka-win64.zip
-            dist/install-vodka-slim.cmd
             dist/SHA256SUMS.txt
 
   # Only this job can write, and it runs nothing from the checkout's build.

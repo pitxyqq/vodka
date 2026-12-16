@@ -508,7 +508,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     match (first, second) {
         (
             "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
-            | "CHANGELOG.md",
+            | "CHANGELOG.md" | "play-without-launcher.cmd",
             None,
         ) => Some(clean),
         ("linux", Some(file))
@@ -891,6 +891,7 @@ mod tests {
             assert!(allowed_release_entry(path).is_none(), "{path:?}");
         }
         assert!(allowed_release_entry(r".\scripts\get-runtimes.ps1").is_some());
+        assert!(allowed_release_entry("play-without-launcher.cmd").is_some());
     }
 
     use super::*;
