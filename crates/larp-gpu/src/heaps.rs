@@ -38,9 +38,9 @@
 //! pressure): made and let go every frame, they would otherwise make and
 //! release a heap at the boundary. When memory use reaches the target on a
 //! tight-budget card, the sweep can release each idle card spare
-//! ([`Kind::CardGeometry`] trims cold empty heaps gradually, up to 2 per
-//! sweep, down to `keep = 1`). Past the budget, it shortens the wait on any
-//! card.
+//! ([`Kind::CardGeometry`] trims cold empty heaps gradually, down to one:
+//! [`card_trim_quota`]). Near the budget or past it, it shortens the wait and
+//! gives back more at once, on any card.
 //! A heap's number stays
 //! its own while it lives (pieces name it); a released
 //! one's number is taken by the next heap made. Releasing is safe once every
@@ -774,7 +774,7 @@ fn release(kind: Kind, released: Option<Heap>) {
 }
 
 fn card_spare_idle_ms(f: crate::cardmem::Figures, tight: bool) -> Option<u64> {
-    if f.over_budget() {
+    if f.near_budget() {
         Some(OVER_BUDGET_IDLE_MS)
     } else if tight && f.budget != 0 && f.used >= f.target() {
         Some(SPARE_IDLE_MS)
@@ -791,11 +791,11 @@ fn trim_card_spare(growth: Growth, empty: bool, empty_since: Option<u64>, now: u
 
 /// Per-sweep trim quota `(keep, most)` for a card heap kind: leave at least
 /// `keep` empty spares and release at most `most` cold empty heaps per tick.
-/// Past the budget (`over`) every kind gives back more at once: a 4 MiB
+/// Near or past the budget (`near`) every kind gives back more at once: a 4 MiB
 /// geometry heap is a sixteenth of a small card's buffer heap, so its quota
 /// is the larger one.
-fn card_trim_quota(kind: Kind, over: bool) -> (usize, usize) {
-    match (kind, over) {
+fn card_trim_quota(kind: Kind, near: bool) -> (usize, usize) {
+    match (kind, near) {
         (Kind::CardGeometry, false) => (1, 2),
         (Kind::CardGeometry, true) => (1, 16),
         (_, false) => (0, 1),
@@ -846,7 +846,7 @@ pub(crate) fn trim_idle_card_spare() {
     let now = crate::host::now_ms();
     let mut released = Vec::new();
     for kind in CARD_KINDS {
-        let (keep, most) = card_trim_quota(kind, f.over_budget());
+        let (keep, most) = card_trim_quota(kind, f.near_budget());
         let mut pool = pool(kind);
         let indices = select_card_trims(
             pool.growth,
@@ -1044,14 +1044,16 @@ mod tests {
     }
 
     #[test]
-    fn only_over_budget_cards_use_the_short_spare_timeout() {
+    fn cards_near_their_budget_use_the_short_spare_timeout() {
         use crate::cardmem::Figures;
         for (budget, tight) in [(7_u64 << 30, true), (16 << 30, false)] {
             let f = Figures { budget, system: budget, used: 0 };
             let normal = tight.then_some(SPARE_IDLE_MS);
             assert_eq!(card_spare_idle_ms(Figures { used: f.target() - 1, ..f }, tight), None);
             assert_eq!(card_spare_idle_ms(Figures { used: f.target(), ..f }, tight), normal);
-            assert_eq!(card_spare_idle_ms(Figures { used: budget, ..f }, tight), normal);
+            let middle = f.target() + (budget - f.target()) / 2;
+            assert_eq!(card_spare_idle_ms(Figures { used: middle, ..f }, tight), normal);
+            assert_eq!(card_spare_idle_ms(Figures { used: middle + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
             assert_eq!(card_spare_idle_ms(Figures { used: budget + 1, ..f }, tight), Some(OVER_BUDGET_IDLE_MS));
         }
         assert_eq!(card_spare_idle_ms(Figures { budget: 0, system: 0, used: 1 }, true), None);

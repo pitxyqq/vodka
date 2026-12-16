@@ -141,6 +141,15 @@ impl Figures {
         self.budget != 0 && self.used > self.budget
     }
 
+    /// Whether the use is in the half of the margin next to the budget. Empty
+    /// heaps go back from here on: waiting for [`Self::over_budget`] starts
+    /// once the system already pages, and vkd3d-proton never reports use past
+    /// the budget at all. (Adapted from Marukooh's VODKA #3277.)
+    pub(crate) fn near_budget(&self) -> bool {
+        let target = self.target();
+        self.budget != 0 && self.used > target + (self.budget - target) / 2
+    }
+
     /// Adapted from Testgithub-cpu's VODKA #1377. Keep the nearest band
     /// whole within the margin. Past the budget, allow both near-band
     /// drops as in VGLALALA's vodka-rdna 9cd83d07, even without refusals -
@@ -161,7 +170,11 @@ impl Figures {
                 over_budget
             }
         } else if self.budget != 0 && self.used > self.target() {
-            CARD_OVER_MOST
+            // A small card sits past its target for whole sessions: one level
+            // for any overrun kept the middle band thinned however little was
+            // missing. In the half of its wide margin next to the target only
+            // the far bands give way.
+            if self.budget < SHARE_UNDER && !self.near_budget() { CARD_OVER_LEAST } else { CARD_OVER_MOST }
         } else {
             0
         }
@@ -381,6 +394,8 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 /// The most the card past its target but within budget asks for (far and middle
 /// bands thinned, the nearest whole).
 const CARD_OVER_MOST: u32 = 2;
+/// What a tight-budget card just past its target asks for (far bands only).
+const CARD_OVER_LEAST: u32 = 1;
 
 /// The pressure floor of a card past its budget with no refusals, for the
 /// run. Since v0.7.2 (#1905) that alone may raise the level to
@@ -560,6 +575,29 @@ fn shortage(refused: u64, space: u64, budget: u64, next_budget: Option<u64>) -> 
     if next_budget.is_some_and(|next| next > budget) { space } else { refused }
 }
 
+/// How long one of the texture pools' heaps stands empty before it goes back
+/// near the budget, and the least time between two such releases.
+const EMPTY_SWEEP_MS: u64 = 1_000;
+
+/// D3D12 Memory Allocator keeps one empty heap a pool and lets it go only
+/// inside a free past the budget. Near the budget, give back one that stood
+/// empty, at most one a second so no frame pays for several.
+/// (Adapted from Marukooh's VODKA #3277.)
+fn release_empty_texture_heap(card: Option<Figures>) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if !card.is_some_and(|f| f.near_budget()) {
+        return;
+    }
+    let (now, last) = (crate::host::now_ms(), LAST.load(Relaxed));
+    if sweep_due(now, last) && LAST.compare_exchange(last, now, Relaxed, Relaxed).is_ok() {
+        crate::texheap::release_one_aged_empty(EMPTY_SWEEP_MS);
+    }
+}
+
+fn sweep_due(now: u64, last: u64) -> bool {
+    now.saturating_sub(last) >= EMPTY_SWEEP_MS
+}
+
 /// Steps the pressure once for the title's frame `frame`; called as the
 /// frame begins (`crate::frame`). A second call for the same frame does
 /// nothing.
@@ -570,6 +608,7 @@ pub(crate) fn pressure_tick(frame: u64) {
         return;
     }
     let card = figures();
+    release_empty_texture_heap(card);
     // Only this function accesses PRESSURE, always by try_lock. Serialize
     // the sample and elastic step so two ticks cannot consume the same event.
     let Ok(mut g) = PRESSURE.try_lock() else { return };
@@ -1238,11 +1277,16 @@ mod tests {
             let f = Figures { budget, system: budget, used: 0 };
             // Past the hard budget: capped at the nearest-whole level on a
             // tight-budget card, the most on a large one (#2807).
-            let over = if budget < SHARE_UNDER { CARD_OVER_MOST } else { MOST_PRESSURE };
+            let tight = budget < SHARE_UNDER;
+            let over = if tight { CARD_OVER_MOST } else { MOST_PRESSURE };
+            let least = if tight { CARD_OVER_LEAST } else { CARD_OVER_MOST };
+            let middle = f.target() + (budget - f.target()) / 2;
             for (used, floor) in [
                 (0, 0),
                 (f.target(), 0),
-                (f.target() + 1, 2),
+                (f.target() + 1, least),
+                (middle, least),
+                (middle + 1, 2),
                 (budget, 2),
                 (budget + 1, over),
             ] {
@@ -1250,6 +1294,37 @@ mod tests {
             }
         }
         assert_eq!(Figures { budget: 0, system: 0, used: GIB }.pressure_floor(), 0);
+    }
+
+    #[test]
+    fn a_tight_card_gets_its_middle_band_back_in_the_near_half_of_the_margin() {
+        // An 8 GB card's figures from a long run: a budget of 6750 MB.
+        let at = |mb: u64| Figures { budget: 6750 << 20, system: 6750 << 20, used: mb << 20 };
+        let sample = |mb: u64| Sample { card_floor: at(mb).pressure_floor(), ..CALM };
+        assert!(!at(6100).near_budget() && at(6400).near_budget());
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, sample(6400), 10_000), [1, 2]);
+        assert_eq!(adaptive_drop(p.level, 2), 1);
+        // Reclaimed heaps bring the use down: the middle band is whole again,
+        // the far ones stay thinned while the card is past its target.
+        assert_eq!(run(&mut p, sample(6100), LOWER_FRAMES * 4), [1]);
+        assert_eq!(adaptive_drop(p.level, 2), 0);
+        assert!(run(&mut p, sample(6100), 10_000).is_empty());
+        // Use climbing again thins it within RAISE_FRAMES, and calm restores it.
+        assert_eq!(run(&mut p, sample(6400), RAISE_FRAMES), [2]);
+        assert_eq!(run(&mut p, sample(6100), LOWER_FRAMES), [1]);
+        // Back over at once: a bounce, so the next calm asked for is longer.
+        assert_eq!(run(&mut p, sample(6400), RAISE_FRAMES), [2]);
+        assert!(run(&mut p, sample(6100), LOWER_FRAMES * 2 - 1).is_empty());
+        assert_eq!(run(&mut p, sample(6100), 1), [1]);
+    }
+
+    #[test]
+    fn no_budget_is_never_near_and_empty_heaps_go_back_one_a_second() {
+        assert!(!Figures { budget: 0, system: 0, used: GIB }.near_budget());
+        assert!(!sweep_due(EMPTY_SWEEP_MS - 1, 0));
+        assert!(sweep_due(EMPTY_SWEEP_MS, 0));
+        assert!(!sweep_due(5, 10));
     }
 
     #[test]
