@@ -20,6 +20,21 @@ It is an unofficial fork of VODKA by **skuza**, kept in step with upstream relea
 
 v0.7.6-slim.4 adds more on top of that. In its first 36-minute session on an RTX 5060 8 GB, VRAM was at or over the limit 11% of the time, against 43% in the session before it on the previous version. Those two sessions took **different routes**, so treat this as a first impression, not a benchmark. [Your numbers](https://github.com/pitxyqq/vodka-slim/issues/new/choose) are welcome, good or bad.
 
+### Why staying under the limit matters
+
+From the logs of four play sessions (about 3 hours) with vodka-slim on an RTX 5060 8 GB:
+
+| VRAM against the limit Windows sets | Average FPS | Draws per frame |
+|---|---|---|
+| 200 MB or more free | **28.3** | 4925 |
+| 0 to 200 MB free | 25.9 | 4528 |
+| 0 to 200 MB over | 22.8 | 5764 |
+| 200 MB or more over | **19.2** | 5546 |
+
+Frame rate falls as the card runs over its limit, which is what this fork works to prevent. This compares moments within vodka-slim (slim.4 and slim.5), **not vodka-slim with stock VODKA**, and the scenes over the limit were somewhat heavier. Long sessions could still go over it. Slim.6 and the slim.9 test build address that, but have not been measured yet.
+
+<sub>RTX 5060 8 GB, Core i5-14400F, 32 GB RAM, Windows 11, 1080p, Series S profile, DLSS Quality, 2x frame generation, Reflex, 30 FPS cap. FPS is before frame generation. 278 samples of 900 frames each, leaving out the first 3 minutes of each session and menus.</sub>
+
 **Is it for you?**
 - **Yes:** an NVIDIA RTX card with 8 GB. It is developed on an RTX 5060 8 GB with the Series S profile.
 - **Probably not:** 16 GB or more. Use [upstream VODKA](https://github.com/skuza-oss/vodka) instead.
