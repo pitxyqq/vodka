@@ -1,6 +1,6 @@
 VODKA tuned for 8 GB graphics cards: lower VRAM use, with nearby detail kept first. Based on upstream v0.7.6.
 
-> **This is a test build.** It passes the automated tests, but has not been played yet, and its effect on speed has not been measured. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and go back to [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8).
+> **This is a test build.** It passes the automated tests, but has not been played yet, and its effect on speed in the game has not been measured. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and go back to [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8).
 
 ## Download
 
@@ -11,21 +11,18 @@ On first start, choose your game folder and install the recommended files under 
 
 ## What's new
 
-**Graphics data no longer gets stuck in the PC's memory on 8 GB cards.**
+**VODKA now goes by what your graphics card really holds.**
 
-- vodka-slim moved buffer copies that were idle for two seconds from the graphics card to the PC's memory whenever the card was past its memory target. In a 45-minute session on an RTX 5060 8 GB, that was all the time.
-- They could return only below about 3.7 GB of use, and that session used 5.9 to 7.0 GB. So they stayed, and the card read them over the slower PCIe bus from then on.
-- Copies now stay on the card until it is close to its budget, and return while there is room. A small memory leak in the same code is fixed too.
-- The log's `card memory summary` line says how much moved each way (`copies_to_pc_mb`, `copies_to_card_mb`).
+- On small cards, Windows can report more free video memory than there is. What doesn't fit goes to the PC's memory without being reported, and the card reads it far more slowly. On an RTX 5060 8 GB this started at about 6 GB, while Windows gave a limit of about 6.7 GB. Data there was read at 13 GB/s instead of 340.
+- vodka-slim now checks once a second how much is really on the card, and lowers its limit to match when the card is full. This applies to cards under 10 GB. `LARP_CARD_ROOM=0` turns it off.
+- The streaming budgets could step down to 60% and then never come back. They now return once there is room. They can also go down to 50%, so distant textures may look softer when the card is full.
+- The log's `card memory summary` line shows how much is off the card (`off_card_mb`).
 
-**Newer versions of fixes that were already here:**
+The limit was measured with a small test program, not in the game. This build aims at the frame rate drop after about 15 minutes of play, but whether it cures it is not known yet. The copy change in v0.7.6-slim.9 did not: in a 26-minute session it moved nothing, and the drop was still there.
 
-- Frame generation counts its short pause after switching off correctly ([#2725](https://github.com/skuza-oss/vodka/pull/2725)).
-- Less waiting when the game's memory is read while it changes ([#3431](https://github.com/skuza-oss/vodka/pull/3431)), and fewer reads while looking for shaders ([#2905](https://github.com/skuza-oss/vodka/pull/2905)).
-- Mods load in a fixed order, and a second copy of a mod host is skipped ([#3692](https://github.com/skuza-oss/vodka/pull/3692)).
-- Small corrections to the audio look-ahead ([#3195](https://github.com/skuza-oss/vodka/pull/3195)), the lighting split ([#3543](https://github.com/skuza-oss/vodka/pull/3543)) and a log counter ([#3265](https://github.com/skuza-oss/vodka/pull/3265)).
+**Tip:** other programs use the same memory. Wallpaper Engine alone held about 415 MB on the test PC, so pause or close it while you play.
 
-The launcher is the same as in [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8), with the switch to main VODKA and back.
+The launcher works the same as in [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8). This build also has the changes from [v0.7.6-slim.9](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.9).
 
 ## Check the download
 

@@ -90,6 +90,18 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
 
 <details>
+<summary>Added in v0.7.6-slim.10 (test build)</summary>
+
+- **The budget is what the card really holds:** on an RTX 5060 8 GB, memory past about 6 GB went to the PC's memory while Windows gave a limit of about 6.7 GB and still counted it as on the card. vodka-slim now reads Windows' GPU memory counters once a second and lowers its budget to match when the card is full. `LARP_CARD_ROOM=0` turns this off. `off_card_mb` in the log's `card memory summary` line shows how much is off the card.
+- **Streaming budgets come back:** they could stay at their lowest step for the rest of a session. They now return once a step fits, and can go down to 50%.
+
+The limit was measured with a small test program. The effect in the game has not been measured yet. The slim.9 copy change below moved nothing in a 26-minute session, and the frame rate still fell after about 15 minutes.
+
+It passes the `larp-gpu` (1382), `larp-hle` (514) and `larp` (131) unit tests. Three older cache version checks fail, as they did before this change.
+
+</details>
+
+<details>
 <summary>Added in v0.7.6-slim.9 (test build), with every pull request</summary>
 
 This comes from reviewing the fork's own changes against the log of a 45-minute session on an RTX 5060 8 GB. It has not been measured in a play session yet.
