@@ -175,8 +175,8 @@ impl Schedule {
         }
     }
 
-    fn adaptive(self, nvidia: bool, wine: bool) -> bool {
-        nvidia && !wine && matches!(self, Self::Automatic | Self::Pressure)
+    fn adaptive(self, allowed: bool) -> bool {
+        allowed && matches!(self, Self::Automatic | Self::Pressure)
     }
 
     fn keep_waiting(self, look: u32, accelerated: bool) -> bool {
@@ -227,7 +227,7 @@ pub(crate) fn start() {
         let Some(schedule) = Schedule::parse(value.as_deref()) else {
             return;
         };
-        let adaptive = schedule.adaptive(larp_shader::emit::host_nvidia(), crate::host::on_wine());
+        let adaptive = schedule.adaptive(crate::vendor::policy().adaptive_driver_cache);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
         match std::thread::Builder::new()
             .name("larp-driver-cache".into())
@@ -912,9 +912,8 @@ mod tests {
         assert_eq!(Schedule::parse(None), Some(Schedule::Automatic));
         assert_eq!(Schedule::parse(Some(" 1 ")), Some(Schedule::Automatic));
         for schedule in [Schedule::Automatic, Schedule::Pressure] {
-            assert!(schedule.adaptive(true, false));
-            assert!(!schedule.adaptive(false, false));
-            assert!(!schedule.adaptive(true, true));
+            assert!(schedule.adaptive(true));
+            assert!(!schedule.adaptive(false));
             assert_eq!(schedule.look_interval(1, true), Duration::from_secs(15));
             assert_eq!(schedule.look_interval(2, true), Duration::from_secs(60));
             assert_eq!(schedule.look_interval(1, false), Duration::from_secs(60));
@@ -922,7 +921,7 @@ mod tests {
         assert!(!Schedule::Automatic.keep_waiting(1, false));
         for (value, secs) in [("report", 60), ("60", 60), ("8", 8), ("2", 2)] {
             let schedule = Schedule::parse(Some(value)).unwrap();
-            assert!(!schedule.adaptive(true, false));
+            assert!(!schedule.adaptive(true));
             assert_eq!(schedule.interval(), Duration::from_secs(secs));
             assert_eq!(schedule.look_interval(1, false), Duration::from_secs(secs));
             assert_eq!(schedule == Schedule::Report, value == "report");

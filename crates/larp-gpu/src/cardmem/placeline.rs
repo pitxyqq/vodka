@@ -112,6 +112,30 @@ pub(crate) fn note(copy: &Arc<Shadow>) {
     }
 }
 
+pub(super) static COOLDOWN_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Default)]
+struct Calm {
+    last: u64,
+    streak: u64,
+}
+
+impl Calm {
+    fn room(&mut self, frame: u64, until: u64, pressure: u32, room: u64) -> u64 {
+        if frame < until || pressure != 0 || room == 0 {
+            self.streak = 0;
+        } else if self.last != frame {
+            self.streak = if self.last.checked_add(1) == Some(frame) && self.last >= until {
+                self.streak.saturating_add(1)
+            } else {
+                1
+            };
+        }
+        self.last = frame;
+        if self.streak >= 60 { room } else { 0 }
+    }
+}
+
 /// Called under the submission lock before planning any new flight.
 pub(crate) fn mover() {
     if !enabled() {
@@ -134,6 +158,7 @@ pub(crate) fn mover() {
         let demoted = crate::shadow::demote_cold(budget_bytes, idle_ms, idle_frames);
         if demoted != 0 {
             MOVED[0].fetch_add(demoted, Relaxed);
+            super::note_demotion(frame);
             tracing::debug!(
                 frame,
                 mib = (demoted as f64) / ((1 << 20) as f64),
@@ -143,7 +168,14 @@ pub(crate) fn mover() {
         return;
     }
 
-    let placing = super::placement_room();
+    // Sample even without candidates, once per frame: the placement line
+    // opens only after a calm streak with no pressure. A tight card in play
+    // has none, so what it gave back returns by a line of its own.
+    static CALM: Mutex<Calm> = Mutex::new(Calm { last: 0, streak: 0 });
+    let until = COOLDOWN_UNTIL.load(Relaxed);
+    let available = if frame < until { 0 } else { super::placement_room() };
+    let placing = CALM.lock().unwrap_or_else(|e| e.into_inner())
+        .room(frame, until, super::pressure_level(), available);
     let back = super::bring_back_room().min(BACK_PER_FRAME);
     let headroom = placing.max(back);
     if headroom == 0 && !cfg!(feature = "diagnostics") {
@@ -442,6 +474,32 @@ mod tests {
         assert_eq!(give_back(&f(6700)), Some((2_000, 30, PER_FRAME * 2)));
         assert_eq!(give_back(&f(6960)), Some((1_000, 15, PER_FRAME * 4)));
         assert_eq!(give_back(&crate::cardmem::Figures { budget: 0, system: 0, used: 1 }), None);
+    }
+
+    #[test]
+    fn promotion_requires_cooldown_then_consecutive_calm_frames() {
+        let mut calm = Calm::default();
+        for frame in 1..60 {
+            assert_eq!(calm.room(frame, 0, 0, 50), 0);
+            assert_eq!(calm.room(frame, 0, 0, 50), 0);
+        }
+        assert_eq!(calm.room(60, 0, 0, 50), 50);
+        for frame in 61..661 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        for frame in 661..720 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        assert_eq!(calm.room(720, 661, 0, 50), 50);
+        assert_eq!(calm.room(721, 661, 1, 50), 0);
+        assert_eq!(calm.room(722, 661, 0, 50), 0);
+        assert_eq!(calm.room(723, 661, 0, 0), 0);
+        assert_eq!(calm.streak, 0);
+        for frame in 724..783 {
+            assert_eq!(calm.room(frame, 661, 0, 50), 0);
+        }
+        assert_eq!(calm.room(784, 661, 0, 50), 0);
+        assert_eq!(calm.streak, 1);
     }
 
     #[test]

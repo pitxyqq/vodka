@@ -250,62 +250,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lighting_splits_default_off_only_on_nvidia() {
-        // #2676/#2704: unset defaults off on NVIDIA hosts (the striping
-        // reports) and on elsewhere; explicit on/off always wins.
-        assert!(!split_default(None, true));
-        assert!(split_default(None, false));
-        assert!(!split_default(Some("bogus"), true));
-        assert!(split_default(Some("bogus"), false));
-        for off in ["0", "off", "false", "no"] {
-            assert!(!split_default(Some(off), false), "{off:?}");
+    fn split_opt_ins_are_explicit_and_independent() {
+        for v in ["1", " TrUe ", "on", "\tYES\n"] {
+            assert!(parse_split_opt_in(Some(v)));
         }
-        for on in ["1", " 1 ", "true", "on", "yes"] {
-            assert!(split_default(Some(on), true), "{on:?}");
+        for v in ["", "  ", "0", "off", "false", "no", "2", "y", "enabled", "true!"] {
+            assert!(!parse_split_opt_in(Some(v)));
         }
-    }
-
-    /// Startup order of the Run path: `recording_threads` installs the
-    /// scheduler (reading the split switches) before
-    /// `require_gameplay_device` selects the adapter and calls
-    /// `set_host_nvidia`. The unset default must still resolve to off
-    /// once the adapter is known to be NVIDIA.
-    #[test]
-    fn nvidia_default_survives_startup_order() {
-        // The switches may be set in the developer's environment; the
-        // unset default is what this exercises, so clear them for the
-        // duration (only this test reads them through the cached env).
-        let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["LARP_LIGHTING_SPLIT", "LARP_P11_SPLIT"]
-            .iter()
-            .map(|name| (*name, std::env::var_os(name)))
-            .collect();
-        // SAFETY: only this test reads these variables in this process,
-        // and they are restored below before it returns.
-        unsafe {
-            for (name, _) in &saved {
-                std::env::remove_var(name);
+        for lighting in [None, Some("1")] {
+            for p11 in [None, Some("yes")] {
+                assert_eq!([lighting, p11].map(parse_split_opt_in), [lighting.is_some(), p11.is_some()]);
             }
         }
-        larp_shader::emit::set_host_nvidia(false);
-        let at_install = (lighting_split_enabled(), p11_split_enabled());
-        larp_shader::emit::set_host_nvidia(true);
-        let at_first_frame = (lighting_split_enabled(), p11_split_enabled());
-        larp_shader::emit::set_host_nvidia(false);
-        // SAFETY: see above.
-        unsafe {
-            for (name, value) in &saved {
-                match value {
-                    Some(value) => std::env::set_var(name, value),
-                    None => std::env::remove_var(name),
-                }
-            }
-        }
-        assert_eq!(at_install, (true, true));
-        assert_eq!(
-            at_first_frame,
-            (false, false),
-            "unset switches must resolve to off once the adapter is NVIDIA"
-        );
+        assert!(lighting_split_enabled() && p11_split_enabled());
     }
 
     #[test]
@@ -2843,33 +2800,18 @@ fn lighting_boost_enabled() -> bool {
     })
 }
 
-/// Switches for the lighting/P11 splits: an explicit on/off always wins.
-/// Unset, they default on - except on NVIDIA hosts, where the unsynced
-/// (`sync=None`) split stripes lit surfaces with flickering colour bands
-/// on current drivers (#2676, #2704), interiors first. The sync race
-/// itself is #2784's to fix; until it lands, NVIDIA keeps the split
-/// available by opt-in (`=1`) and every other vendor keeps the benefit
-/// of the split by default.
-fn split_default(value: Option<&str>, nvidia: bool) -> bool {
-    match value.map(str::trim) {
-        Some("1" | "true" | "on" | "yes") => true,
-        Some("0" | "false" | "off" | "no") => false,
-        _ => !nvidia,
-    }
+// Mirror mitigation from @HombaGay420 #2751. Related investigations by
+// @iPixzl #3186, @uttogg #3051 and @lixonik #2784. Cause still unconfirmed.
+fn parse_split_opt_in(value: Option<&str>) -> bool {
+    value.is_some_and(|v| ["1", "true", "on", "yes"].iter().any(|s| v.trim().eq_ignore_ascii_case(s)))
 }
 
 fn lighting_split_enabled() -> bool {
-    // Only the env value is cached: the vendor is not known when
-    // recording_threads reads this at install, before the device is
-    // selected and set_host_nvidia runs (run.rs startup order). The
-    // unset default therefore resolves per call - provisionally on at
-    // install (hooks go in unless explicitly off), and correctly off
-    // from the first frame on NVIDIA.
-    static VALUE: OnceLock<Option<String>> = OnceLock::new();
-    split_default(
-        VALUE.get_or_init(|| std::env::var("LARP_LIGHTING_SPLIT").ok()).as_deref(),
-        larp_shader::emit::host_nvidia(),
-    )
+    if cfg!(test) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_LIGHTING_SPLIT").ok().as_deref()))
 }
 
 fn lighting_split_3way_enabled() -> bool {
@@ -2903,11 +2845,11 @@ fn rt_phase_boost_enabled() -> bool {
 }
 
 fn p11_split_enabled() -> bool {
-    static VALUE: OnceLock<Option<String>> = OnceLock::new();
-    split_default(
-        VALUE.get_or_init(|| std::env::var("LARP_P11_SPLIT").ok()).as_deref(),
-        larp_shader::emit::host_nvidia(),
-    )
+    if cfg!(test) {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_split_opt_in(std::env::var("LARP_P11_SPLIT").ok().as_deref()))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

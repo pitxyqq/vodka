@@ -90,6 +90,21 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
 
 <details>
+<summary>Added in v0.7.7-slim.1 (test build)</summary>
+
+All of upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7), merged with this fork's changes by hand. The combination has not been measured in a play session yet.
+
+- **Less VRAM, from upstream:** freed space for buffer copies is reused instead of growing, ray tracing data is compacted, and unused memory goes back after half a second once the card is over its budget. On their RTX 3070 8 GB, upstream measured 917 MB less in use and 6 to 13% more FPS than v0.7.6. Those numbers are for upstream's build, not this one.
+- **Where both had a fix, one was kept:** upstream's for copy memory, draw preparation, sparse memory and ray tracing tables, because it covered this fork's. This fork's for the real card limit (`LARP_CARD_ROOM`), the streaming budgets, the texture margins on small cards and closing command lists on worker threads (`LARP_DEFER_CLOSE=1` goes back to upstream's way).
+- **From upstream's launcher:** settings profiles you can save and share, and a retry when a download is cut off.
+
+**The first start takes longer:** shaders are translated again once. Keep the shader cache.
+
+It passes the `larp-gpu` (1646), `larp-hle` (552), `larp` (164) and launcher tests. Three older cache version checks fail, as they did before this change.
+
+</details>
+
+<details>
 <summary>Added in v0.7.6-slim.10 (test build)</summary>
 
 - **The budget is what the card really holds:** on an RTX 5060 8 GB, memory past about 6 GB went to the PC's memory while Windows gave a limit of about 6.7 GB and still counted it as on the card. vodka-slim now reads Windows' GPU memory counters once a second and lowers its budget to match when the card is full. `LARP_CARD_ROOM=0` turns this off. `off_card_mb` in the log's `card memory summary` line shows how much is off the card.
@@ -205,7 +220,8 @@ VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`
 
 ## Requirements
 
-- **NVIDIA GeForce RTX** is the tested Windows configuration. **AMD Radeon RDNA 2 and newer** support is experimental. Start with FSR and leave NVIDIA features off. GPUs without mesh shaders may show missing objects. Intel graphics remain unverified.
+- **Minimum GPU** is **NVIDIA RTX** or **AMD Radeon RX 6000+ (RDNA 2+)**, with **8 GB or more of VRAM** on either family. NVIDIA RTX is the tested Windows configuration. GPUs without mesh shaders may show missing objects.
+- ⚠️ AMD Radeon support is experimental (RDNA 2 or newer). Even high-end GPUs may crash, show missing textures or fail to start. Start with FSR and frame generation off.
 - Selected Radeon RX 7000 cards enable the car glass shader by default. RX 6000, RX 9000 and unrecognized Radeon devices skip it because some drivers hang or crash during compilation. Car windows may appear dark or flicker when it is skipped. Set `LARP_AMD_GLASS_PREPASS=0` before starting the launcher to disable the shader on other Radeon cards.
 - Windows 10 or 11 x64 and an x86-64-v3 CPU with AVX2. For experimental Linux support, see the [Linux guide](linux/README.md).
 - A Direct3D 12 GPU and driver with enhanced barriers, Shader Model 6.6, Resource Binding Tier 3 for direct descriptor indexing, and support for 32-lane waves. Hardware ray tracing requires DXR. The benchmark below used an RTX 3070 and the Series S preset. Other GPUs, drivers, and the Series X preset may behave differently. [Direct3D 12 descriptor indexing requirements](https://microsoft.github.io/DirectX-Specs/d3d/HLSL_SM_6_6_DynamicResources.html#device-capability).
@@ -342,6 +358,10 @@ Use the top row of number keys. Release the number to keep that pressure, then r
 
 - **Live hotkeys:** `F5` Force On-Foot toggle · `F6` cursor lock/unlock · `F7` First-Person View · `F8` cycle vehicle camera auto-center (`auto` 1.5 s / `off` / `on`) · `[` / `]` live AimSensitivity · `F9` performance HUD · `F10` settings & live Controls · `Alt+Enter` borderless fullscreen toggle.
 
+### Photo mode export
+
+Use the game's capture action in photo mode to save a full-size SDR PNG. The file is in the `screenshots` folder under Vodka's active data directory. Run `vodka.exe config` to see the directory, or set `LARP_DATA_DIR` to choose it. HDR10 captures are converted to SDR for the PNG.
+
 ### Post-Processing & Screen Effects
 
 In **Settings → Graphics → Post-Processing & Screen Effects** (also in `settings.ini` and the in-game `F10` menu), you can toggle:
@@ -416,7 +436,7 @@ Hardware preparation checks each saved compute pipeline on the current driver. I
 
 For a repeatable GPU crash, enable **Settings → Advanced → GPU crash details** before launching again. This adds diagnostic overhead. Turn it off after collecting the log. Command-line users can set `LARP_D3D12_DRED=hw` for hardware breadcrumbs on supported devices.
 
-Keep the shader cache when updating. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
+Keep the shader cache when updating. Upgrading to v0.7.7 requires one shader rebuild. Future updates can reuse unchanged translations when your GPU profile and settings match the verified shader table. The first launch can take longer while VODKA refreshes the pipeline manifest. It loads previously used pipelines and shadow casters while there is enough free RAM and Windows commit space.
 
 The log reports frame intervals of 65 ms or more after startup. Search for `hitch: frame interval` and `DLSS frame generation: paused`. Times are in milliseconds. The preparation, wait and presentation counters can overlap, so adding them can overstate the delay.
 

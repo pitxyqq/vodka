@@ -1,4 +1,4 @@
-VODKA tuned for 8 GB graphics cards: lower VRAM use, with nearby detail kept first. Based on upstream v0.7.6.
+VODKA tuned for 8 GB graphics cards: lower VRAM use, with nearby detail kept first. Based on upstream v0.7.7.
 
 > **This is a test build.** It passes the automated tests, but has not been played yet, and its effect on speed in the game has not been measured. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and go back to [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8).
 
@@ -11,18 +11,16 @@ On first start, choose your game folder and install the recommended files under 
 
 ## What's new
 
-**VODKA now goes by what your graphics card really holds.**
+**Everything in upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7), together with this fork's changes for 8 GB cards.**
 
-- On small cards, Windows can report more free video memory than there is. What doesn't fit goes to the PC's memory without being reported, and the card reads it far more slowly. On an RTX 5060 8 GB this started at about 6 GB, while Windows gave a limit of about 6.7 GB. Data there was read at 13 GB/s instead of 340.
-- vodka-slim now checks once a second how much is really on the card, and lowers its limit to match when the card is full. This applies to cards under 10 GB. `LARP_CARD_ROOM=0` turns it off.
-- The streaming budgets could step down to 60% and then never come back. They now return once there is room. They can also go down to 50%, so distant textures may look softer when the card is full.
-- The log's `card memory summary` line shows how much is off the card (`off_card_mb`).
+- **Less VRAM:** freed space for buffer copies is reused, ray tracing data is compacted, and unused memory goes back after half a second once the card is over its budget. On an RTX 3070 8 GB, upstream measured 917 MB less in use, 6 to 13% more FPS and far fewer hitches while driving fast, compared with v0.7.6. Those are upstream's numbers for upstream's build. This one has not been measured.
+- **The real card limit stays:** Windows can report more free video memory than there is. vodka-slim still checks what is really on the card and lowers its limit to match (cards under 10 GB, new in the v0.7.6-slim.10 test build).
+- **Where both had a fix for the same thing, only one was kept,** so they don't work against each other. The README lists which.
+- **Launcher:** settings profiles you can save, share and switch, and a retry when a download is cut off. **Try main VODKA** still works.
 
-The limit was measured with a small test program, not in the game. This build aims at the frame rate drop after about 15 minutes of play, but whether it cures it is not known yet. The copy change in v0.7.6-slim.9 did not: in a 26-minute session it moved nothing, and the drop was still there.
+**The first start takes longer:** shaders are translated again once. Don't delete the shader cache.
 
 **Tip:** other programs use the same memory. Wallpaper Engine alone held about 415 MB on the test PC, so pause or close it while you play.
-
-The launcher works the same as in [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8). This build also has the changes from [v0.7.6-slim.9](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.9).
 
 ## Check the download
 

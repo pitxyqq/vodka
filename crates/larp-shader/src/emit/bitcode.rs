@@ -1455,78 +1455,49 @@ impl Module {
         live
     }
 
-    /// The blocks block `b` branches to.
-    fn successors(&self, b: usize) -> Succs {
-        successors(self.blocks[b].term)
-    }
-
-    /// `LARP_JOIN_EDGES` (on by default on Windows, `super::join_edges`): a block with no phi
-    /// and no instruction that only jumps on (the lowering gives every forward edge into a
-    /// join a block of its own, for what it computes on that edge, and most stay empty) is
-    /// left out: the block before it goes straight on and the target's phis name that block.
-    /// A loop whose exits all lead to one join then has one exit block, as DXC's code has, not
-    /// one empty block per exit, which the AMD compiler joined behind per-lane flags. Not
-    /// where the block before already reaches the target (its two sides would be one block
-    /// with two values), nor for the entry. Exact: no instruction moves. A block left out
-    /// keeps no way in, so [`Self::write`] (blocks reached from the entry) leaves it out.
-    /// Ported from upstream larpcity/larp ca64b8f7 (cool_fox 1e316adbe).
+    /// VGLALALA, vodka-rdna #164 (cool_fox): bypass empty join edges
+    /// before repairing latches. A second edge from the same block could
+    /// carry a different phi value, so leave that triangle intact.
     pub fn skip_empty_edges(&mut self) {
-        let n = self.blocks.len();
-        let reached = {
-            let mut seen = vec![false; n];
-            let mut stack = Vec::new();
-            if n > 0 {
-                seen[0] = true;
-                stack.push(0usize);
-            }
-            while let Some(b) = stack.pop() {
-                for &s in self.successors(b).iter() {
-                    if !seen[s] {
-                        seen[s] = true;
-                        stack.push(s);
-                    }
-                }
-            }
-            seen
-        };
-        let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for b in (0..n).filter(|&b| reached[b]) {
-            for &s in self.successors(b).iter() {
-                preds[s].push(b);
-            }
+        if self.blocks.is_empty() {
+            return;
         }
-        for t in 1..n {
-            if !reached[t] || !self.blocks[t].phis.is_empty() || !self.blocks[t].body.is_empty() {
+        let (rpo, mut preds) = self.reachable_graph();
+        for edge in rpo.into_iter().skip(1) {
+            let block = &self.blocks[edge];
+            if !block.phis.is_empty() || !block.body.is_empty() {
                 continue;
             }
-            let Some(Term::Br(target)) = self.blocks[t].term else {
-                continue;
-            };
-            let [p] = preds[t][..] else { continue };
-            if target == t || p == t || self.successors(p).contains(&target) {
+            let Some(Term::Br(target)) = block.term else { continue };
+            let [from] = preds[edge][..] else { continue };
+            if target == edge || from == edge || target == from || preds[target].contains(&from) {
                 continue;
             }
-            let to = |x: usize| if x == t { target } else { x };
-            self.blocks[p].term = match self.blocks[p].term {
-                Some(Term::Br(x)) => Some(Term::Br(to(x))),
-                Some(Term::CondBr(c, x, y)) => Some(Term::CondBr(c, to(x), to(y))),
-                other => other,
+            let term = match self.blocks[from].term {
+                Some(Term::Br(t)) => {
+                    debug_assert_eq!(t, edge);
+                    Term::Br(target)
+                }
+                Some(Term::CondBr(c, t, f)) => {
+                    debug_assert_ne!(t == edge, f == edge);
+                    if t == edge { Term::CondBr(c, target, f) } else { Term::CondBr(c, t, target) }
+                }
+                Some(Term::Ret) | None => unreachable!("predecessor must branch"),
             };
+            self.blocks[from].term = Some(term);
             for &id in &self.blocks[target].phis {
-                if let Op::Phi(incoming) = &mut self.insts[id as usize].op {
-                    for (_, from) in incoming.iter_mut() {
-                        if *from == t {
-                            *from = p;
-                        }
+                let Op::Phi(incoming) = &mut self.insts[id as usize].op else { unreachable!() };
+                for (_, source) in incoming {
+                    if *source == edge {
+                        *source = from;
                     }
                 }
             }
-            // (no way in: not written)
-            preds[t].clear();
-            if let Some(k) = preds[target].iter().position(|&q| q == t) {
-                preds[target][k] = p;
-            }
-            self.blocks[t].term = Some(Term::Ret);
+            let source = preds[target].iter_mut().find(|q| **q == edge).expect("edge into target");
+            *source = from;
+            preds[edge].clear();
+            debug_assert!(!successors(self.blocks[from].term).contains(&edge));
+            self.blocks[edge].term = Some(Term::Ret);
         }
     }
 
@@ -1643,9 +1614,7 @@ impl Module {
         }
     }
 
-    /// Reverse postorder from the entry, predecessors, immediate dominators
-    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
-    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+    fn reachable_graph(&self) -> (Vec<usize>, Vec<Vec<usize>>) {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         let mut seen = vec![false; n];
@@ -1669,15 +1638,23 @@ impl Module {
         }
         post.reverse();
         let rpo = post;
-        let mut order = vec![usize::MAX; n];
-        for (i, &b) in rpo.iter().enumerate() {
-            order[b] = i;
-        }
         let mut preds = vec![Vec::new(); n];
         for &b in &rpo {
             for &s in succs(b).iter() {
                 preds[s].push(b);
             }
+        }
+        (rpo, preds)
+    }
+
+    /// Reverse postorder from the entry, predecessors, immediate dominators
+    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+        let n = self.blocks.len();
+        let (rpo, preds) = self.reachable_graph();
+        let mut order = vec![usize::MAX; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b] = i;
         }
         let mut idom = vec![usize::MAX; n];
         idom[0] = 0;
@@ -2448,7 +2425,7 @@ fn successors(term: Option<Term>) -> Succs {
     match term {
         Some(Term::Br(t)) => Succs { to: [t, 0], len: 1 },
         Some(Term::CondBr(_, t, f)) => Succs { to: [t, f], len: 2 },
-        _ => Succs { to: [0, 0], len: 0 },
+        Some(Term::Ret) | None => Succs { to: [0, 0], len: 0 },
     }
 }
 
@@ -2722,6 +2699,7 @@ mod tests {
         m.set_phi(p_outer, vec![(zero, entry), (next, latch)]);
         m.set_phi(p_inner, vec![(p_outer, outer), (next, latch)]);
 
+        m.skip_empty_edges();
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
@@ -2770,5 +2748,68 @@ mod tests {
         assert!(matches!(m.blocks[j].term, Some(Term::CondBr(_, t, f)) if t == e3 && f == k));
         assert!(matches!(m.blocks[e3].term, Some(Term::Br(t)) if t == k));
         let _ = m.write();
+    }
+
+    #[test]
+    fn empty_chains_keep_entry_phis_and_cycles() {
+        for (first, second) in [(1, 2), (2, 1)] {
+            let mut m = Module::default();
+            for _ in 0..5 { m.new_block(); }
+            m.terminate(0, Term::Br(first));
+            m.terminate(first, Term::Br(second));
+            m.terminate(second, Term::Br(3));
+            let ty = m.int(32);
+            let z = m.i32(0);
+            let phi = m.phi(3, ty);
+            m.set_phi(phi, vec![(z, second)]);
+            m.terminate(3, Term::Br(4));
+            m.terminate(4, Term::Br(4));
+            m.skip_empty_edges();
+            assert_eq!(m.reachable_graph().0, [0, 3, 4]);
+            assert!(matches!(m.blocks[1].term, Some(Term::Ret)));
+            assert!(matches!(m.blocks[2].term, Some(Term::Ret)));
+            let V::Inst(id) = phi else { unreachable!() };
+            assert!(matches!(&m.insts[id as usize].op, Op::Phi(v) if v == &[(z, 0)]));
+        }
+        let mut m = Module::default();
+        for _ in 0..3 { m.new_block(); }
+        let c = m.bool(true);
+        m.terminate(0, Term::CondBr(c, 1, 1));
+        m.terminate(1, Term::Br(2));
+        m.terminate(2, Term::Br(1));
+        m.skip_empty_edges();
+        assert_eq!(m.reachable_graph().0, [0, 1, 2]);
+    }
+
+    #[test]
+    fn bypassed_back_edge_is_repaired_before_loop_shaping() {
+        let mut m = Module::default();
+        for _ in 0..7 { m.new_block(); }
+        let c = m.bool(true);
+        let z = m.i32(0);
+        let one = m.i32(1);
+        let ty = m.int(32);
+        let phi = m.phi(1, ty);
+        m.set_phi(phi, vec![(z, 0), (z, 4), (one, 5)]);
+        m.terminate(0, Term::Br(1));
+        m.terminate(1, Term::CondBr(c, 2, 3));
+        m.terminate(2, Term::CondBr(c, 4, 6));
+        m.terminate(3, Term::CondBr(c, 6, 5));
+        m.terminate(4, Term::Br(1));
+        m.terminate(5, Term::Br(1));
+        m.terminate(6, Term::Ret);
+        m.skip_empty_edges();
+        assert_eq!(m.reachable_graph().1[1].len(), 3);
+        m.single_latches();
+        assert_eq!(m.reachable_graph().1[1].len(), 2);
+        m.shape_loops_now();
+        let (order, preds) = m.reachable_graph();
+        for b in order {
+            assert!(!matches!(b, 4 | 5));
+            for &id in &m.blocks[b].phis {
+                let Op::Phi(inputs) = &m.insts[id as usize].op else { unreachable!() };
+                assert!(inputs.iter().all(|(_, from)| preds[b].contains(from)));
+            }
+        }
     }
 }

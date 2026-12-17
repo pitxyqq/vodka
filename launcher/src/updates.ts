@@ -37,7 +37,7 @@ function sawOtherBuild(): void {
 }
 
 function updateBusy(): boolean {
-  return isBusyProcess() || state.runtimeBusy || state.modsBusy || !!state.setupBusy || state.updateInstalling
+  return state.editingProfile || isBusyProcess() || state.runtimeBusy || state.modsBusy || !!state.setupBusy || state.updateInstalling
 }
 
 function releaseSummary(info: UpdateInfo): string {
@@ -361,7 +361,7 @@ async function showSwitchBuild(): Promise<void> {
 async function installUpdate(version?: string, build: 'same' | 'main' | 'slim' = 'same'): Promise<void> {
   if (state.boot?.platform?.updateMode === 'manual') return
   if (state.updateInstalling) return
-  if (state.modsBusy || state.setupBusy) {
+  if (state.editingProfile || state.modsBusy || state.setupBusy) {
     setNotice(t('Wait for the current task to finish before updating.'), true)
     return
   }
