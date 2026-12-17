@@ -90,7 +90,7 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
 
 <details>
-<summary>Added in v0.7.7-slim.1 (test build)</summary>
+<summary>Added in v0.7.7-slim.1</summary>
 
 All of upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7), merged with this fork's changes by hand. The combination has not been measured in a play session yet.
 

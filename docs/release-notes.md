@@ -1,6 +1,6 @@
 VODKA tuned for 8 GB graphics cards: lower VRAM use, with nearby detail kept first. Based on upstream v0.7.7.
 
-> **This is a test build.** It passes the automated tests, but has not been played yet, and its effect on speed in the game has not been measured. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and go back to [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8).
+> **This version is new.** It passes the automated tests, but at release it had not been played yet, and its effect on speed in the game had not been measured. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and go back to [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8).
 
 ## Download
 
