@@ -75,6 +75,18 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
 
 <details>
+<summary>Added in v0.7.6-slim.9 (test build), with every pull request</summary>
+
+This comes from reviewing the fork's own changes against the log of a 45-minute session on an RTX 5060 8 GB. It has not been measured in a play session yet.
+
+- **Buffer copies no longer get stuck in the PC's memory:** they were moved there after two idle seconds whenever the card was past its target, which was the whole session, and could return only below about 3.7 GB of use. They now stay until the card is close to its budget, and return while there is room. `LARP_PLACE_MOVE=0` turns all moving off. The `card memory summary` line in the log says how much moved each way.
+- **Newer versions of pull requests already here:** [#2725](https://github.com/skuza-oss/vodka/pull/2725), [#2905](https://github.com/skuza-oss/vodka/pull/2905), [#3195](https://github.com/skuza-oss/vodka/pull/3195), [#3265](https://github.com/skuza-oss/vodka/pull/3265), [#3431](https://github.com/skuza-oss/vodka/pull/3431), [#3543](https://github.com/skuza-oss/vodka/pull/3543), [#3692](https://github.com/skuza-oss/vodka/pull/3692).
+
+It passes the `larp-gpu` (1378), `larp-hle` (514), `larp` (131) and launcher tests. Translated shaders are kept. The first start of a new version prepares its pipelines again, which can take a few minutes.
+
+</details>
+
+<details>
 <summary>Added in v0.7.6-slim.7 and slim.8</summary>
 
 - **Launcher: try main VODKA and come back.** **Try main VODKA** installs upstream's latest full game build, and **Back to vodka-slim** undoes it. The game code is the same as in v0.7.6-slim.6.
