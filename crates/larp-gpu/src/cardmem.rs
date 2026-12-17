@@ -257,11 +257,13 @@ pub(crate) fn usable_figures(card: Option<Figures>) -> Option<Figures> {
 /// Sample after a large allocation without resetting this frame's placement accounting.
 pub(crate) fn fresh_figures() -> Option<Figures> {
     let asked = ASKED.load(Relaxed);
-    crate::host::host().and_then(|h| h.video_memory()).map(|[system, used, ..]| Figures {
-        budget: if asked == 0 { system } else { system.min(asked) },
-        system,
-        used,
-    })
+    let [system, used, ..] = crate::host::host().and_then(|h| h.video_memory())?;
+    #[cfg(windows)]
+    crate::cardroom::start();
+    // The system's budget can be more than the card has room for.
+    let room = crate::cardroom::room().unwrap_or(u64::MAX);
+    let asked = if asked == 0 { u64::MAX } else { asked };
+    Some(Figures { budget: system.min(asked).min(room), system, used })
 }
 
 /// The card's memory as the layer goes by it this frame; `None`: the
@@ -730,6 +732,8 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         free_in_layer_heaps_mb = free,
         card_mb = mb(f.used),
         unattributed_card_mb = a.unattributed_card_mb(f.used),
+        // Counted as the card's, but in the PC's memory (`crate::cardroom`).
+        off_card_mb = mb(crate::cardroom::spilled()),
         budget_mb = mb(f.budget),
         target_mb = mb(f.target()),
         budget_samples = interval.samples,
@@ -953,6 +957,11 @@ fn cached_tight_budget(cache: &OnceLock<bool>, sample: impl FnOnce() -> Option<F
 /// size: a card of 10 GB has about 9.)
 const SHARE_UNDER: u64 = 10 << 30;
 
+/// Whether `budget` is a tight-budget card's ([`SHARE_UNDER`]).
+pub(crate) fn small_card(budget: u64) -> bool {
+    budget < SHARE_UNDER
+}
+
 // What was given up and what went past the target, since the last line.
 const LOOKS: usize = 0;
 const LOOKS_OVER: usize = 1;
@@ -1019,7 +1028,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),
         mb(f.budget),
-        if f.budget < f.system { " (--card-budget)" } else { "" },
+        if f.budget < f.system { " (lowered)" } else { "" },
         if f.used > f.target() { "over" } else { "under" },
         mb(f.used.abs_diff(f.target())),
         c[LOOKS_OVER],

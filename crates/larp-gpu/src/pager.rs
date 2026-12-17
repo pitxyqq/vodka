@@ -2004,13 +2004,16 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {
 /// The launch's category budgets, in twentieths of which the fit is counted.
 static FIT: Mutex<Option<Fit>> = Mutex::new(None);
 const FIT_WHOLE: u64 = 20;
-/// The least the fit goes to: three fifths of the launch's budgets.
-const FIT_LEAST: u64 = 12;
+/// The least the fit goes to: half of the launch's budgets.
+const FIT_LEAST: u64 = 10;
 /// Frames between two looks (a second at 30), and the looks in a row past
 /// the budget, or with room, before a step.
 const FIT_FRAMES: u64 = 30;
 const FIT_OVER: u32 = 3;
 const FIT_ROOM: u32 = 20;
+/// What stays free past a step up. (A step moved the streamed pool by some
+/// 75 MB, more than its part of the budgets.)
+const FIT_SPARE: u64 = 192 << 20;
 
 #[derive(Clone, Copy, Debug)]
 struct Fit {
@@ -2027,6 +2030,14 @@ impl Fit {
 
     fn budgets(&self) -> [u64; CATEGORIES] {
         self.launch.map(|b| (b * self.part / FIT_WHOLE) & !0xFFFF)
+    }
+
+    /// Whether one step more would still leave the card within its budget.
+    /// (The layer's other pools fill up to near the budget, so waiting for
+    /// them to leave the margin held the fit at its least for good.)
+    fn has_room(&self, used: u64, budget: u64) -> bool {
+        let step = self.launch.iter().sum::<u64>() / FIT_WHOLE;
+        used + step + FIT_SPARE <= budget
     }
 
     /// One look's step: whether the budgets changed.
@@ -2066,7 +2077,7 @@ pub(crate) fn fit_tick(frame: u64, card: crate::cardmem::Figures) {
     let mut g = FIT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(fit) = g.as_mut() else { return };
     let before = fit.budgets();
-    if !fit.step(card.over_budget(), !card.near_budget()) {
+    if !fit.step(card.over_budget(), fit.has_room(card.used, card.budget)) {
         return;
     }
     // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
@@ -2352,6 +2363,18 @@ mod tests {
             f.step(false, true);
         }
         assert_eq!(f.budgets(), launch);
+    }
+
+    #[test]
+    fn the_category_fit_comes_back_once_a_step_fits() {
+        const MB: u64 = 1 << 20;
+        let mut launch = [0; CATEGORIES];
+        launch[0] = 4000 * MB;
+        let f = Fit::new(launch);
+        // A step is 200 MB here, and FIT_SPARE stays free past it.
+        assert!(f.has_room(5608 * MB, 6000 * MB));
+        assert!(!f.has_room(5609 * MB, 6000 * MB));
+        assert!(!f.has_room(6100 * MB, 6000 * MB));
     }
 
     #[test]
