@@ -7,11 +7,11 @@ import { launcherScript, statements } from './launcher-source.mjs'
 
 // Run the actual event handlers without booting Tauri, making network calls,
 // opening native dialogs, or starting a process. Replace only their host APIs.
-const names = ['drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'updateBusy', 'showPreviousVersions', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
+const names = ['drawUpdateUi', 'showCheckResult', 'releaseSummary', 'showUpdate', 'dismissUpdate', 'guardRepeat', 'otherNews', 'sawOtherBuild', 'updateBusy', 'showPreviousVersions', 'showSwitchBuild', 'installUpdate', 'isBusyProcess', 'checkForUpdates', 'updateLocksClose',
   'setUpdateEditingLocked', 'pickPath', 'changePath', 'savePath', 'flushPendingWrites', 'saveConfig', 'reportSaveFailure']
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
 assert.equal(handlers.length, names.length)
-const script = new Script(launcherScript("const laterKey = 'vodka.updateLater'\n" + handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:updater' })
+const script = new Script(launcherScript("const laterKey = 'vodka.updateLater', seenKey = 'vodka.otherBuildSeen'\n" + handlers.map(node => node.getText()).join('\n')), { filename: 'launcher:updater' })
 const releases = [{ latestVersion: '0.6.2', assetSize: 123 }, { latestVersion: '0.5.5' }]
 const core = 'F:\\fixture\\vodka.exe'
 
@@ -146,8 +146,46 @@ test('approval pins the selected tag across a concurrent latest check and waits 
   const forward = s.installUpdate()
   await tick()
   assert.equal(s.requests[3].args.version, null)
+  assert.equal(s.requests[3].args.build, 'same')
   s.requests[3].resolve({})
   await forward
+})
+
+test('switching to main VODKA and back asks first and installs the build that was shown', async () => {
+  for (const [installed, main, build, version] of [[null, true, 'main', '0.7.6'], ['0.7.6', false, 'slim', '0.7.6-slim.7']]) {
+    const s = fixture()
+    s.boot = { mainVersion: installed }
+    for (const lock of ['runtimeBusy', 'modsBusy', 'updateInstalling']) {
+      s[lock] = true
+      await s.showSwitchBuild()
+      assert.equal(s.requests.length, 0, lock)
+      s[lock] = false
+    }
+    const ready = s.showSwitchBuild()
+    const dialog = s.dialog
+    dialog.next.click()
+    assert.equal(s.requests[0].command, 'other_build')
+    assert.equal(s.requests[0].args.larpExe, core)
+    s.requests[0].resolve({ latestVersion: version, updateAvailable: main, main })
+    await ready
+    assert.ok(dialog.title.textContent.includes('v' + version))
+    assert.equal(/8 GB graphics cards.*switch back/.test(dialog.status.textContent), main)
+    assert.match(dialog.status.textContent, /saves and shader cache are kept/)
+    dialog.next.click(2)
+    assert.equal(dialog.open, true)
+    dialog.next.click()
+    await tick()
+    assert.equal(s.requests.length, 2)
+    assert.equal(s.requests[1].command, 'install_update')
+    assert.equal(s.requests[1].args.version, null)
+    assert.equal(s.requests[1].args.build, build)
+    s.requests[1].resolve({})
+  }
+  const s = fixture(), failed = s.showSwitchBuild()
+  s.requests[0].reject('offline')
+  await failed
+  assert.equal(s.dialog.status.textContent, 'offline')
+  assert.equal(s.dialog.next.hidden, true)
 })
 
 test('busy or unsaved state stops a previously opened rollback', async () => {
@@ -304,6 +342,43 @@ test('manual checking keeps the trigger focusable, ignores duplicates and shows 
     assert.match(rail['aria-label'], /0\.7\.1.*0\.7\.2/)
     assert.match(rail.innerHTML, /compact-update.*<svg\/>.*0\.7\.2/)
   }
+})
+
+test('a newer release of the other build is announced once and named on the switch button', async () => {
+  const saved = new Map()
+  const start = async (mainVersion, other) => {
+    const s = fixture(true), shown = {}
+    const part = () => ({ classList: { toggle: (_, on) => { shown.highlight = on } }, setAttribute(key, value) { this[key] = value } })
+    const elements = { 'rail-update-btn': part(), 'menu-switch': part(), 'menu-other-news': part() }
+    s.localStorage = { getItem: key => saved.get(key), setItem: (key, value) => saved.set(key, value) }
+    s.boot = { appVersion: '0.7.6-slim.8', mainVersion }
+    s.icons = { download: '', refresh: '' }
+    s.el = id => elements[id]
+    const check = s.checkForUpdates(false)
+    s.requests[0].resolve({ updateAvailable: false, latestVersion: '0.7.6-slim.8', other })
+    await check
+    return { s, shown, button: elements['menu-switch'], news: elements['menu-other-news'] }
+  }
+  const newer = { latestVersion: '0.7.7', updateAvailable: true, main: true }
+  for (const highlight of [true, false]) {
+    const { s, shown, button, news } = await start(null, newer)
+    assert.match(button.innerHTML, /Try main VODKA.*v0\.7\.7/)
+    assert.equal(news.hidden, false)
+    assert.equal(news.textContent, 'Main VODKA v0.7.7 is available')
+    assert.equal(shown.highlight, highlight)
+    s.sawOtherBuild()
+    s.drawUpdateUi()
+    assert.equal(shown.highlight, false)
+  }
+  const same = await start(null, { latestVersion: '0.7.6', updateAvailable: false, main: true })
+  assert.match(same.button.innerHTML, /Try main VODKA.*v0\.7\.6/)
+  assert.ok(same.news.hidden && !same.shown.highlight)
+  const back = await start('0.7.6', { latestVersion: '0.7.6-slim.9', updateAvailable: true, main: false })
+  assert.match(back.button.innerHTML, /Back to vodka-slim.*v0\.7\.6-slim\.9/)
+  assert.equal(back.news.textContent, 'vodka-slim v0.7.6-slim.9 is available')
+  assert.ok(back.shown.highlight)
+  const unknown = await start(null, null)
+  assert.ok(unknown.news.hidden && !/v\d/.test(unknown.button.innerHTML))
 })
 
 test('Later survives reload only for that release and manual checks always give feedback', async () => {

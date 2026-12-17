@@ -1,10 +1,203 @@
-# VODKA
+# vodka-slim
+
+> **vodka-slim is paused while it is being reworked.** Its downloads and updates are hidden for now, so the install links below do not work. Please use [main VODKA](https://github.com/skuza-oss/vodka/releases/latest) in the meantime: v0.7.7 has its own improvements for 8 GB cards.
+
+**[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few tested fixes for long sessions.**
+
+[Install](#install) · [What's different](#whats-different) · [Report a result or a bug](https://github.com/pitxyqq/vodka-slim/issues/new/choose) · [Upstream VODKA](https://github.com/skuza-oss/vodka)
+
+It is an unofficial fork of VODKA by **skuza**. From v0.7.7-slim.2 on it is upstream's release with only a few small changes, each with a reason from real play logs. Earlier versions carried many more changes. Since VODKA v0.7.7 fixed most of the same problems itself, played side by side upstream ran steadier, so those changes were dropped. You need your own copy of the game: no game files are included.
+
+**Is it for you?**
+- **Yes:** an NVIDIA RTX card with 8 GB. It is developed on an RTX 5060 8 GB with the Series S profile.
+- **Probably not:** 16 GB or more. Use [upstream VODKA](https://github.com/skuza-oss/vodka) instead.
+- **AMD:** the VRAM limits apply there too, but this fork has not been tested on AMD cards.
+
+## Install
+
+You need Windows 10 or 11 and your own copy of the game.
+
+1. Download [`vodka-slim-setup.exe`](https://github.com/pitxyqq/vodka-slim/releases/latest/download/vodka-slim-setup.exe). Prefer no installer? Extract [`vodka-win64.zip`](https://github.com/pitxyqq/vodka-slim/releases/latest/download/vodka-win64.zip) to a new folder instead. Older versions are under [Releases](https://github.com/pitxyqq/vodka-slim/releases).
+2. Start vodka-slim and choose your game folder.
+3. Install the recommended files under **Runtimes**, then play.
+
+It needs no administrator rights and installs beside upstream VODKA, not over it. If upstream is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Updates come from this repository: the launcher offers each full release. If you installed a test build (a pre-release), it offers newer test builds too.
+
+**Try main VODKA** (from v0.7.6-slim.7 on), under the version number or in **Settings → Game & Paths**, installs upstream's latest full game build instead, and then follows upstream's updates. The vodka-slim launcher stays, so **Back to vodka-slim** in the same place undoes it. Settings, saves and the shader cache are kept. Main VODKA does not have this fork's fixes for 8 GB cards. From v0.7.6-slim.8 on, the update check looks at both, so the launcher tells you when the other one has a newer release.
+
+<details>
+<summary>Play without the launcher</summary>
+
+`play-without-launcher.cmd` is included beside `vodka.exe` from v0.7.6-slim.3 on. Extract `vodka-win64.zip` to a new folder and run it: the first time, it offers to download the runtimes and asks for your game folder. After that it starts the game. Press F10 in the game for graphics options.
+
+You can switch between it and the launcher. If the launcher is set up, the `.cmd` uses the same game, save, cache, key binding and mod folders. Other launcher options, such as resolution and **Run as larp.exe**, apply only in the launcher. To update, run `play-without-launcher.cmd update`: it opens the download page, and you extract the new ZIP over the old folder. To choose another game folder, run `play-without-launcher.cmd folder`.
+
+</details>
+
+<details>
+<summary>Can I trust the download?</summary>
+
+Windows may warn that the publisher is unknown, because the files are not code-signed. You don't have to take our word for what is in them: [GitHub builds them](https://github.com/pitxyqq/vodka-slim/blob/main/.github/workflows/release.yml) from this public source and signs a record of the exact commit. With the [GitHub CLI](https://cli.github.com) you can check it:
+
+```
+gh attestation verify vodka-slim-setup.exe --repo pitxyqq/vodka-slim
+```
+
+</details>
+
+<details>
+<summary>Build it yourself</summary>
+
+Install [Git](https://git-scm.com), [Rust](https://rustup.rs) and the Visual Studio C++ build tools, close the game and run [`build-from-source.cmd`](https://github.com/pitxyqq/vodka-slim/blob/main/build-from-source.cmd). It builds the latest `main` in Americas Launcher's `sources\vodka` folder and **discards local source changes there**. Run it again to update.
+
+By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-cpu=x86-64-v3`. The result is `target\release\vodka.exe`. Keep `shader-replace` beside it.
+
+</details>
+
+## What's different
+
+Everything else is upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7), unchanged.
+
+1. **Near textures come back sooner.** When VRAM runs short, VODKA blurs distant textures first and near ones last. On an 8 GB card it could keep near textures blurred for minutes after the memory was free again. Now they recover in about half the time. This change is offered to upstream as [#3040](https://github.com/skuza-oss/vodka/pull/3040).
+2. **No running out of descriptor slots in long sessions.** v0.7.7 could keep taking new slots in busy scenes until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). On the test PC, a 2-hour session reached 75%. This is upstream's open fix [#3999](https://github.com/skuza-oss/vodka/pull/3999) by HombaGay420, included early.
+3. **The launcher** updates from this repository, and can switch to main VODKA and back.
+
+<details>
+<summary>Added in v0.7.7-slim.2</summary>
+
+A fresh start on upstream's v0.7.7 with the two fixes above, replacing everything earlier versions changed in the game itself. It passes upstream's tests and the launcher's, but has not been played yet.
+
+</details>
+
+<details>
+<summary>Earlier versions (before v0.7.7-slim.2)</summary>
+
+These notes describe changes that are no longer included.
+
+<details>
+<summary>Added in v0.7.7-slim.1</summary>
+
+All of upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7), merged with this fork's changes by hand. The combination has not been measured in a play session yet.
+
+- **Less VRAM, from upstream:** freed space for buffer copies is reused instead of growing, ray tracing data is compacted, and unused memory goes back after half a second once the card is over its budget. On their RTX 3070 8 GB, upstream measured 917 MB less in use and 6 to 13% more FPS than v0.7.6. Those numbers are for upstream's build, not this one.
+- **Where both had a fix, one was kept:** upstream's for copy memory, draw preparation, sparse memory and ray tracing tables, because it covered this fork's. This fork's for the real card limit (`LARP_CARD_ROOM`), the streaming budgets, the texture margins on small cards and closing command lists on worker threads (`LARP_DEFER_CLOSE=1` goes back to upstream's way).
+- **From upstream's launcher:** settings profiles you can save and share, and a retry when a download is cut off.
+
+**The first start takes longer:** shaders are translated again once. Keep the shader cache.
+
+It passes the `larp-gpu` (1646), `larp-hle` (552), `larp` (164) and launcher tests. Three older cache version checks fail, as they did before this change.
+
+</details>
+
+<details>
+<summary>Added in v0.7.6-slim.10 (test build)</summary>
+
+- **The budget is what the card really holds:** on an RTX 5060 8 GB, memory past about 6 GB went to the PC's memory while Windows gave a limit of about 6.7 GB and still counted it as on the card. vodka-slim now reads Windows' GPU memory counters once a second and lowers its budget to match when the card is full. `LARP_CARD_ROOM=0` turns this off. `off_card_mb` in the log's `card memory summary` line shows how much is off the card.
+- **Streaming budgets come back:** they could stay at their lowest step for the rest of a session. They now return once a step fits, and can go down to 50%.
+
+The limit was measured with a small test program. The effect in the game has not been measured yet. The slim.9 copy change below moved nothing in a 26-minute session, and the frame rate still fell after about 15 minutes.
+
+It passes the `larp-gpu` (1382), `larp-hle` (514) and `larp` (131) unit tests. Three older cache version checks fail, as they did before this change.
+
+</details>
+
+<details>
+<summary>Added in v0.7.6-slim.9 (test build), with every pull request</summary>
+
+This comes from reviewing the fork's own changes against the log of a 45-minute session on an RTX 5060 8 GB. It has not been measured in a play session yet.
+
+- **Buffer copies no longer get stuck in the PC's memory:** they were moved there after two idle seconds whenever the card was past its target, which was the whole session, and could return only below about 3.7 GB of use. They now stay until the card is close to its budget, and return while there is room. `LARP_PLACE_MOVE=0` turns all moving off. The `card memory summary` line in the log says how much moved each way.
+- **Newer versions of pull requests already here:** [#2725](https://github.com/skuza-oss/vodka/pull/2725), [#2905](https://github.com/skuza-oss/vodka/pull/2905), [#3195](https://github.com/skuza-oss/vodka/pull/3195), [#3265](https://github.com/skuza-oss/vodka/pull/3265), [#3431](https://github.com/skuza-oss/vodka/pull/3431), [#3543](https://github.com/skuza-oss/vodka/pull/3543), [#3692](https://github.com/skuza-oss/vodka/pull/3692).
+
+It passes the `larp-gpu` (1378), `larp-hle` (514), `larp` (131) and launcher tests. Translated shaders are kept. The first start of a new version prepares its pipelines again, which can take a few minutes.
+
+</details>
+
+<details>
+<summary>Added in v0.7.6-slim.7 and slim.8</summary>
+
+- **Launcher: try main VODKA and come back.** **Try main VODKA** installs upstream's latest full game build, and **Back to vodka-slim** undoes it. The game code is the same as in v0.7.6-slim.6.
+- **Launcher: news from both builds** (slim.8). The update check also looks at the build you are not using, and says so once when it has a newer release.
+
+</details>
+
+<details>
+<summary>Added in v0.7.6-slim.6, with every pull request</summary>
+
+This update is about long sessions. In two sessions on an RTX 5060 8 GB, the game ran at about 29 fps while the card was under its memory budget, and at 19 to 23 fps once it was more than 200 MB past it, with a similar number of draws. The driver's own memory grew from 0.9 to 1.65 GB in 90 minutes, and nothing made room for it. These changes have not been measured in a play session yet.
+
+- **Streaming follows the card:** on cards under 10 GB, the streaming budgets step down while the card stays past its budget, to 50% at the lowest, and come back once there has been room for 20 seconds. The budget is what the card really holds: Windows can report several hundred MB more than fits, and moves the rest to slow PC memory without saying so. `LARP_CARD_ROOM=0` goes by the Windows figure alone. The game then gives up what it ranks lowest. `LARP_STREAM_FIT=0` turns this off.
+- **Less empty space held:** video memory for buffers is reserved in 32 MB blocks instead of 64 MB on these cards (`LARP_CARD_HEAP_MB=64` restores that). No more blocks are made for buffer copies once the card is past its target ([#3600](https://github.com/skuza-oss/vodka/pull/3600)). Idle geometry goes back sooner when the card is well past its budget ([#3686](https://github.com/skuza-oss/vodka/pull/3686), used here from pressure level 3 instead of 4), and so does ray tracing's instance memory ([#3687](https://github.com/skuza-oss/vodka/pull/3687)). Texture conversion packs its scratch memory tighter ([#3680](https://github.com/skuza-oss/vodka/pull/3680)).
+- **Steadier frames:** the frame clock keeps its rhythm when the game repeats its frame rate request ([#3584](https://github.com/skuza-oss/vodka/pull/3584)). Trials of which threads build command lists no longer count the frames right after a switch ([#3579](https://github.com/skuza-oss/vodka/pull/3579)). Fewer global locks and less sorting: [#3592](https://github.com/skuza-oss/vodka/pull/3592), [#3572](https://github.com/skuza-oss/vodka/pull/3572), [#3618](https://github.com/skuza-oss/vodka/pull/3618).
+- **Small fixes:** a mod host that fails to load is tried again from a later folder ([#3692](https://github.com/skuza-oss/vodka/pull/3692)), reversing the mouse wheel drops the steps still waiting ([#3589](https://github.com/skuza-oss/vodka/pull/3589)), frame generation falls back if its pacing thread cannot start ([#3542](https://github.com/skuza-oss/vodka/pull/3542)), and log lines behind an error are written in order ([#3656](https://github.com/skuza-oss/vodka/pull/3656)).
+- **Launcher:** updates now renew `larp.exe` for clip recorders, and Windows' list of apps shows the right version.
+- **Clearer memory figures in the log:** [#3630](https://github.com/skuza-oss/vodka/pull/3630), the streaming budget in use and the empty space in texture memory.
+
+It passes the `larp-gpu` (1374), `larp-hle` (512), `larp` (125), `larp-formats` (101), `larp-core` (31), `larp-pipeline` (22) and launcher tests. Translated shaders are kept. The first start of a new version prepares its pipelines again, which can take a few minutes.
+
+</details>
+
+<details>
+<summary>Added in v0.7.6-slim.5, with every pull request</summary>
+
+Figures here are the pull request authors' own. This update as a whole has not been measured in the game yet.
+
+- **VRAM:** a texture pool that was raised for a busy scene comes back down once the card is past its target ([#3521](https://github.com/skuza-oss/vodka/pull/3521)). Screen-sized 8-bit targets no longer share memory with others on cards under 10 GB, which fixes the coloured bands in the Focus view ([#2434](https://github.com/skuza-oss/vodka/pull/2434)). A budget reported as zero while the game starts is ignored ([#3546](https://github.com/skuza-oss/vodka/pull/3546)).
+- **Fewer stalls:** the threads that build command lists always run above normal priority again ([#2352](https://github.com/skuza-oss/vodka/pull/2352)), which matters most on CPUs without many spare cores. `LARP_THIN_PRIORITY=normal-unthrottled` still turns that off. Texture uploads and memory release no longer queue up behind one lock ([#2796](https://github.com/skuza-oss/vodka/pull/2796)), and the submitting thread waits less in other places ([#1294](https://github.com/skuza-oss/vodka/pull/1294), [#1119](https://github.com/skuza-oss/vodka/pull/1119), [#2858](https://github.com/skuza-oss/vodka/pull/2858), [#1210](https://github.com/skuza-oss/vodka/pull/1210)).
+- **Shorter shader preparation:** it makes only the pipelines that **Play** would ask for, and reads the history as a stream (the preparation part of [#3549](https://github.com/skuza-oss/vodka/pull/3549), and [#2048](https://github.com/skuza-oss/vodka/pull/2048)). With the whole pull request, its author measured 350 s down to about 190 s, and peak memory from 18.3 GB down to 10.6 GB, on an RTX 3070.
+- **Image fixes:** car windows no longer break into squares while the camera turns ([#3449](https://github.com/skuza-oss/vodka/pull/3449), which builds on [#2259](https://github.com/skuza-oss/vodka/pull/2259); tested by its author on an RTX 5060 8 GB). Mirrors no longer get black patches with the lighting split on ([#3543](https://github.com/skuza-oss/vodka/pull/3543)). Idle memory copies are refreshed before they are used again ([#2757](https://github.com/skuza-oss/vodka/pull/2757)), and [#3547](https://github.com/skuza-oss/vodka/pull/3547).
+- **Less CPU work and memory:** [#2932](https://github.com/skuza-oss/vodka/pull/2932), [#2143](https://github.com/skuza-oss/vodka/pull/2143), [#1693](https://github.com/skuza-oss/vodka/pull/1693), [#1248](https://github.com/skuza-oss/vodka/pull/1248), [#1465](https://github.com/skuza-oss/vodka/pull/1465), [#2069](https://github.com/skuza-oss/vodka/pull/2069), [#1090](https://github.com/skuza-oss/vodka/pull/1090).
+- **Less disk use over time:** saved pipelines that no recent version lists and no run has read for 14 days are removed. Adapted from [#2607](https://github.com/skuza-oss/vodka/pull/2607). Nothing is removed in the first 14 days. `LARP_CACHE_MAX_AGE_DAYS=0` keeps everything.
+- **Clearer diagnostics:** the hitch line in the log now says whether the game waited for a pipeline ([#3555](https://github.com/skuza-oss/vodka/pull/3555)) or for command lists, and which kind of wait it was. The Perf Advisor gives fewer false memory warnings ([#3508](https://github.com/skuza-oss/vodka/pull/3508)).
+- **Small fixes:** [#2137](https://github.com/skuza-oss/vodka/pull/2137), [#2509](https://github.com/skuza-oss/vodka/pull/2509), [#2075](https://github.com/skuza-oss/vodka/pull/2075), [#2074](https://github.com/skuza-oss/vodka/pull/2074).
+
+It passes the `larp-gpu` (1360), `larp-hle` (511), `larp` (124) and launcher tests, except the three `v072_cache_compat` pins that already differed. Translated shaders from v0.7.6-slim.4 are kept, apart from the one behind the car-window fix.
+
+</details>
+
+<details>
+<summary>Added in v0.7.6-slim.1 to slim.4, with every pull request</summary>
+
+- **Empty video memory goes back sooner:** geometry tiles get their own 4 MiB heaps ([#2457](https://github.com/skuza-oss/vodka/pull/2457)), so one tile no longer keeps a whole 64 MiB heap alive. Idle buffer, geometry and texture heaps are released while the card is *near* its budget, not only once it is past it (texture heaps adapted from [#3277](https://github.com/skuza-oss/vodka/pull/3277)).
+- **Middle-distance textures come back first:** just past its target an 8 GB card now thins only the far texture bands. The middle band gives way in the half of the margin next to the budget.
+- **What is on screen is paged out last:** render targets and card buffers get a higher Windows residency priority than streamed textures; staging memory gets a lower one ([#3342](https://github.com/skuza-oss/vodka/pull/3342)). `LARP_RESIDENCY_PRIORITY=0` turns it off.
+- **Less system memory held:** [#2892](https://github.com/skuza-oss/vodka/pull/2892), [#2967](https://github.com/skuza-oss/vodka/pull/2967), [#3427](https://github.com/skuza-oss/vodka/pull/3427), [#3089](https://github.com/skuza-oss/vodka/pull/3089).
+- **Less CPU work per frame:** [#3348](https://github.com/skuza-oss/vodka/pull/3348), [#3332](https://github.com/skuza-oss/vodka/pull/3332), [#3405](https://github.com/skuza-oss/vodka/pull/3405), [#3484](https://github.com/skuza-oss/vodka/pull/3484), [#3450](https://github.com/skuza-oss/vodka/pull/3450), [#3419](https://github.com/skuza-oss/vodka/pull/3419), [#3396](https://github.com/skuza-oss/vodka/pull/3396), [#3391](https://github.com/skuza-oss/vodka/pull/3391), [#3331](https://github.com/skuza-oss/vodka/pull/3331), [#3411](https://github.com/skuza-oss/vodka/pull/3411), [#3299](https://github.com/skuza-oss/vodka/pull/3299), [#3432](https://github.com/skuza-oss/vodka/pull/3432), [#3434](https://github.com/skuza-oss/vodka/pull/3434), [#3443](https://github.com/skuza-oss/vodka/pull/3443), [#3456](https://github.com/skuza-oss/vodka/pull/3456), [#3457](https://github.com/skuza-oss/vodka/pull/3457), [#3461](https://github.com/skuza-oss/vodka/pull/3461), [#3477](https://github.com/skuza-oss/vodka/pull/3477), [#2954](https://github.com/skuza-oss/vodka/pull/2954). Command lists now close on the worker threads; `LARP_DEFER_CLOSE=1` restores the old order.
+- **Correctness:** [#3295](https://github.com/skuza-oss/vodka/pull/3295), [#3327](https://github.com/skuza-oss/vodka/pull/3327), [#3341](https://github.com/skuza-oss/vodka/pull/3341), [#3431](https://github.com/skuza-oss/vodka/pull/3431). **Clearer memory figures in the log and F9:** [#3308](https://github.com/skuza-oss/vodka/pull/3308), [#3423](https://github.com/skuza-oss/vodka/pull/3423), [#3426](https://github.com/skuza-oss/vodka/pull/3426).
+
+This update passes `cargo check` and the `larp-gpu` (1317), `larp-hle` (510) and `larp` (124) tests, except the three `v072_cache_compat` pins that already differed before it, with the same hashes. A new version can still prepare the shaders again, which took about 20 minutes on an i5-14400F.
+
+</details>
+
+<details>
+<summary>Carried over from the v0.7.5 version</summary>
+
+- **VRAM budget enforcement on tight cards** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #547/#975): wider target margin, copy-placement cap with upscaler reserve, shadow demotion to system RAM under pressure, idle heap/copy trimming — the card stays under its DXGI budget instead of paging into a device removal.
+- **Interior texture quality** ([#3040](https://github.com/skuza-oss/vodka/pull/3040), adapted from #2807/#2669/#516): card-only streaming pressure is capped so near textures stay sharp, card-raised thinning unwinds even with a full pool, and a kept-mip floor stops reload thrash.
+- **Lighting-split colour striping fix** ([#2784](https://github.com/skuza-oss/vodka/pull/2784) sync-race root fix, plus the NVIDIA-scoped split defaults from #3040).
+- **Launcher “Run as larp.exe” alias for clip recorders** ([#1822](https://github.com/skuza-oss/vodka/pull/1822)): opt-in hard-link alias so Medal labels clips correctly; launcher updates renew it (from v0.7.6-slim.6 on), never deletes a foreign `larp.exe`, and mirrors the GPU preference and shader-heap profile to the alias path.
+- **Checked small fixes:** #2600 (texture-reader test), #2327 (zero-budget pressure samples), #2306 (F9 over-budget readout), #2770 (compaction allocations), #2886 (descriptor snapshot leak), #2329 (allocator leases), #2557 (launcher budget floor), #2311 (pending-copy heap-growth accounting), #2976 (pending pipeline records).
+- **Enhanced low-VRAM tier:** earlier target stop, tighter placement/categories, and faster copy/heap unloading in the over-budget zone.
+
+</details>
+
+</details>
+
+## Feedback
+
+[Open an issue](https://github.com/pitxyqq/vodka-slim/issues/new/choose) with your card, settings and log. Please report problems with this fork here rather than to upstream. If it helps you, a star makes it easier for other 8 GB players to find.
+
+**This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
+
+---
+
+# Upstream VODKA documentation
+
+Everything below is VODKA's own documentation. Its downloads, such as `VODKA-Setup.exe`, are on the [upstream releases page](https://github.com/skuza-oss/vodka/releases) and do not include this fork's changes.
 
 **[💬 Join VODKA on Fluxer](https://fluxer.gg/KWtkSeP9)** · **[☕ Support on Ko-fi](https://ko-fi.com/skuza)**
 
 VODKA (by **skuza**) is a high-performance standalone Windows x64 fork of `larp`, an Xbox Series compatibility layer. It runs the title from a copy you supply and focuses on pushing rendered frame rates, VRAM stability, and effortless PC setup.
-
-**This repository and its release ZIP contain no original game files, game code, game assets, saves, caches, or proprietary SDK binaries.** Supply your own copy of the Xbox Series title. The project is independent of the game's developer and publisher. The layer uses replacement HLSL written by hand or adapted from the layer's own shader translation output. See `shaders/replace/README.md` in the source tree.
 
 ## Community & support
 
@@ -80,6 +273,8 @@ $env:LARP_FRAME_RATE = '60'
 ```
 
 Run `.\vodka.exe config` to see the active data and cache paths. On Windows they default to `%LOCALAPPDATA%\larp\data` and `%LOCALAPPDATA%\larp\cache`. If a `data` or `cache` folder already exists beside `vodka.exe`, as in a portable installation, that folder is used instead, and the launcher picks it up on first run too. Set `LARP_DATA_DIR` and `LARP_CACHE_DIR` to use other locations outside the source checkout.
+
+Saved pipelines that no recent version lists and no run has read for 14 days are removed from the cache in the background, ten minutes after the game starts. Otherwise each update that changes a shader, and each driver update, leaves files behind that nothing uses again. vodka-slim first records what is in use for 14 days and removes nothing until then. Set `LARP_CACHE_MAX_AGE_DAYS` to another number of days, or to `0` to keep everything. Saves, settings, translated shaders and the pipeline lists are never removed.
 
 ### DLSS 5 Neural Rendering
 
@@ -218,7 +413,11 @@ To pre-translate shaders into the active `LARP_CACHE_DIR\shaders` cache before l
 .\vodka.exe prepare-shaders 'F:\Games\Xbox Series Title' --pipelines
 ```
 
-Choose **Settings → Advanced → Shader preparation**. **Full** is the launcher default. **Balanced** prepares compute shaders and graphics shaders used in previous draws. **Fast** translates shaders without preparing pipelines. On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
+Choose **Settings → Advanced → Shader preparation**. All modes translate shaders. **Fast** stops there. On hardware, **Balanced** also prepares the same compute pipelines used during play. **Full**, the launcher default, additionally translates quad-mask pixel shaders recorded during earlier play. Graphics pipelines still need the game's actual render state and are prepared at launch. With `LARP_WARP=1`, Balanced checks compute and previously drawn shaders, and Full checks all translated shaders. These software checks leave hardware pipeline blobs alone.
+
+On the command line, use `--prepare-mode full`, `--prepare-mode balanced` or `--prepare-mode fast`. The CLI defaults to Fast. The existing `--pipelines` flag selects Full and cannot be combined with `--prepare-mode`.
+
+Hardware preparation checks each saved compute pipeline on the current driver. It can repair stale or damaged entries without clearing the rest of the cache.
 
 ## Diagnosing long frames
 
@@ -234,10 +433,10 @@ Optional environment variables for troubleshooting are listed below. Restart the
 
 | Variable | Effect |
 | --- | --- |
-| `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. |
+| `LARP_HITCH_MS=100` | Log frames of 100 ms or longer. Set to `0` to disable these reports. Unset, frames of 65 ms or longer are logged, or of twice the typical frame time when the game runs slower than that. |
 | `LARP_HOST_RAM_FLOOR_MB=768` | Skip new optional GPU copies when free system memory drops below 768 MiB. Off by default. Host copies may take more memory and run slower. |
-| `LARP_THIN_PRIORITY=normal` | Restore the previous translator thread priority and Windows power policy. |
-| `LARP_THIN_PRIORITY=normal-unthrottled` | Keep translator threads at normal priority while requesting the same Windows power policy as the default demand mode. Use this to test priority inheritance separately from power throttling. |
+| `LARP_THIN_PRIORITY=normal` | Keep translator threads at normal priority and restore the previous Windows power policy. `demand` raises them only while a submission waits (the v0.7.3 default). |
+| `LARP_THIN_PRIORITY=normal-unthrottled` | Keep translator threads at normal priority while requesting the same Windows power policy as demand mode. Use this to test priority inheritance separately from power throttling. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_ADAPTIVE_MIP_LIMITS=1` | Experimental. Allow up to four times as many texture requests per frame after two slow frames. Keeps the game's page budget and returns to normal under RAM or VRAM pressure. Off by default. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
@@ -246,6 +445,7 @@ Optional environment variables for troubleshooting are listed below. Restart the
 | `LARP_KEEP_GRAPHICS_PIPELINES=base` | Keep extra base pipelines in RAM. `all` adds quad variants. Both can increase startup time and memory use. Extra retention stops below 4 GiB of physical or commit headroom. Leave unset for selective preloading. |
 | `LARP_RR_PREWARM_SR=0` | Skip early creation of the fallback upscaler on high-memory GPUs. |
 | `LARP_DLSS_KEEP_SR=1` | Keep Super Resolution resident alongside Ray Reconstruction on all GPUs. By default, GPUs under 10 GiB DXGI budget (or with under 1 GiB headroom) release idle Super Resolution after 3 s of clean Ray Reconstruction to avoid duplicate VRAM use, with a 15 s backoff if the game alternates rapidly. Set `=0` to always release on any GPU. |
+| `LARP_XMEM_SMALL_ARENA=0` | Give each of the title's small blocks of 2 MiB pages a reservation of its own again. By default they take places in large arenas reserved once, which keeps frame pacing even in long sessions. |
 
 Scheduling, pipeline retention and long-frame diagnostics incorporate work from [recompdev/Tequila v0.1.0](https://github.com/recompdev/tequila/tree/b1bafc74a939a183e36f98b175cb277c15a50b1f) under the GNU GPL.
 

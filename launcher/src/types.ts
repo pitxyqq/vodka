@@ -54,6 +54,7 @@ export interface LaunchOptions {
   perfOverlay: boolean
   hidePipelineBanner: boolean
   autoMinimize: boolean
+  recordingAlias: boolean
   gameLanguage: string
   ultrawide: boolean
   disableNativeMods: boolean
@@ -139,6 +140,8 @@ export interface Bootstrap {
   startupStatus: import('./api/diagnostics').DiagnosticStatus | null
   firstRun: boolean
   appVersion: string
+  /** The version of main VODKA, when its game build is installed. */
+  mainVersion?: string | null
   systemLanguage: string | null
   config: Config
   configPath: string
@@ -159,6 +162,10 @@ export interface UpdateInfo {
   assetSize: number | null
   checksumsUrl: string | null
   source?: string
+  /** Main VODKA's game build rather than a vodka-slim release. */
+  main?: boolean
+  /** The newest release of the build that is not installed. */
+  other?: UpdateInfo | null
 }
 
 export interface UpdateProgress {

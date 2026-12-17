@@ -206,6 +206,12 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'toggle',
   },
   {
+    key: 'recordingAlias',
+    label: 'Run as larp.exe for Clip Recorders',
+    description: 'Lets recorders such as Medal recognize the game. Starts a hard link named larp.exe.',
+    control: 'toggle',
+  },
+  {
     key: 'skipIntro',
     label: 'Skip Intro Movies',
     description: '',
@@ -232,7 +238,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'prepareMode',
     label: 'Shader preparation',
-    description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
+    description: 'Fast translates shaders. Balanced also prepares compute pipelines. Full adds graphics shader variants from your play history.',
     control: 'select',
     choices: [['full', 'Full'], ['balanced', 'Balanced'], ['fast', 'Fast']],
   },
@@ -289,16 +295,16 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'Stream Budget',
     description: "A number can only lower the game's streaming limits per category. On Windows with 12 to 24 GB of VRAM, leave blank to keep the full native pool.",
     control: 'integer',
-    min: 1,
+    min: 512,
     placeholder: 'Default',
     unit: 'MB',
   },
   {
     key: 'cardBudget',
     label: 'Video memory limit',
-    description: '',
+    description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.',
     control: 'integer',
-    min: 1,
+    min: 512,
     placeholder: 'Default',
     unit: 'MB',
   },
@@ -533,7 +539,7 @@ export const upscalingTabFields: string[] = [
 ]
 
 /** Game & everyday paths tab (launch preference + core user directories). */
-export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
+export const gameTabLaunchFields: string[] = ['gameLanguage', 'autoMinimize', 'recordingAlias', 'skipIntro', 'weatherFix', 'rainFix', 'rain_fix']
 export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir', 'cacheDir', 'bindings']
 
 /** Advanced tuning fields moved cleanly out of everyday tabs. */

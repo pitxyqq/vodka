@@ -105,6 +105,9 @@ function gameRows(): string {
             ? `<button type="button" class="btn sm" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>`
             : `<button type="button" class="btn sm" data-action="previous-versions">
             ${icons.revert}<span>${tx('Other versions')}</span>
+          </button>
+          <button type="button" class="btn sm" data-action="switch-build">
+            ${icons.refresh}<span>${tx(state.boot?.mainVersion ? 'Back to vodka-slim' : 'Try main VODKA')}</span>
           </button>`}
         </div>
       </div>

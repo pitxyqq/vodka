@@ -98,6 +98,9 @@ pub struct LaunchOptions {
     pub perf_overlay: bool,
     pub hide_pipeline_banner: bool,
     pub auto_minimize: bool,
+    /// Start the game as `larp.exe` (a hard link to vodka.exe) so recorders
+    /// that identify games by image name, such as Medal, recognize it.
+    pub recording_alias: bool,
     pub game_language: String,
     pub ultrawide: bool,
     pub disable_native_mods: bool,
@@ -175,6 +178,7 @@ impl Default for LaunchOptions {
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
+            recording_alias: false,
             game_language: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
@@ -309,14 +313,20 @@ impl Config {
     }
 
     pub fn load(base: &Path) -> Result<Self> {
-        match Self::read_saved(base)? {
+        let saved = Self::read_saved(base)?;
+        #[cfg(windows)]
+        let adopted = if saved.is_none() { from_upstream(base) } else { None };
+        #[cfg(not(windows))]
+        let adopted: Option<Self> = None;
+        let first = adopted.is_some();
+        match saved.or(adopted) {
             Some(mut config) => {
                 #[cfg(target_os = "linux")]
                 crate::platform::Environment::capture().populate(&mut config)?;
                 let beside = env::current_exe()
                     .ok()
                     .and_then(|exe| exe.parent().map(Path::to_owned));
-                let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref());
+                let mut dirty = crate::platform::migrate_core(&mut config.paths, beside.as_deref()) || first;
                 let workers = config.launch.subrender_workers;
                 if workers != 0 && !(5..=8).contains(&workers) {
                     config.launch.subrender_workers = workers.clamp(5, 8);
@@ -332,6 +342,24 @@ impl Config {
                 }
                 if !SUPPORTED_GAME_LANGUAGES.contains(&config.launch.game_language.as_str()) {
                     config.launch.game_language = "auto".into();
+                    dirty = true;
+                }
+                // Clear legacy/typo MB budgets below the floor (e.g. `8` entered
+                // as GB instead of MB, #2550) so upgrades auto-recover to Default.
+                if config
+                    .launch
+                    .stream_budget
+                    .is_some_and(|amount| amount < MIN_MEMORY_BUDGET_MB)
+                {
+                    config.launch.stream_budget = None;
+                    dirty = true;
+                }
+                if config
+                    .launch
+                    .card_budget
+                    .is_some_and(|amount| amount < MIN_MEMORY_BUDGET_MB)
+                {
+                    config.launch.card_budget = None;
                     dirty = true;
                 }
                 if config.migrate_profiles() || dirty {
@@ -425,8 +453,8 @@ impl Config {
             ("Card budget", options.card_budget),
         ] {
             ensure!(
-                value.is_none_or(|amount| (1..=(u64::MAX >> 20)).contains(&amount)),
-                "{label} must be a positive number of MB"
+                value.is_none_or(|amount| (MIN_MEMORY_BUDGET_MB..=(u64::MAX >> 20)).contains(&amount)),
+                "{label} must be at least {MIN_MEMORY_BUDGET_MB} MB (in megabytes, e.g. 6144 for 6 GB)"
             );
         }
         ensure!(
@@ -454,6 +482,11 @@ impl Config {
         Ok(())
     }
 }
+
+/// Minimum explicit `--stream-budget` / `--card-budget` value in MB.
+/// Rejects accidental GB entries like `8` (8 MB) that cause severe VRAM
+/// thrashing and `DEVICE_HUNG` crashes (#2550).
+const MIN_MEMORY_BUDGET_MB: u64 = 512;
 
 pub fn absolute(path: &Path) -> Result<PathBuf> {
     ensure!(path.is_absolute(), "Choose an absolute path");
@@ -580,6 +613,21 @@ pub fn validate_path(key: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The first start beside an upstream VODKA: its saved settings, so the game
+/// folder, saves and shader cache stay where they are. Not its core or shader
+/// folder, which are upstream's build: the launcher takes the ones beside it.
+/// A portable folder keeps to itself.
+#[cfg(windows)]
+fn from_upstream(base: &Path) -> Option<Config> {
+    if base.file_name()? != "app.pitxyqq.vodka-slim" {
+        return None;
+    }
+    let mut config = Config::read_saved(&base.with_file_name("app.skuza.vodka")).ok()??;
+    config.paths.larp_exe = PathBuf::new();
+    config.paths.shader_replace = PathBuf::new();
+    Some(config)
+}
+
 #[cfg(any(windows,test))]
 pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
     let is_legacy_name = paths
@@ -611,6 +659,35 @@ pub fn migrate_core_exe(paths: &mut Paths, beside: Option<&Path>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn first_start_keeps_upstream_saves_but_never_its_core() {
+        let temp = tempfile::tempdir().unwrap();
+        let (slim, upstream) = (temp.path().join("app.pitxyqq.vodka-slim"), temp.path().join("app.skuza.vodka"));
+        assert!(from_upstream(&slim).is_none());
+        fs::create_dir(&upstream).unwrap();
+        let core = temp.path().join("upstream").join("vodka.exe");
+        fs::create_dir(core.parent().unwrap()).unwrap();
+        fs::write(&core, "").unwrap();
+        let mut theirs = Config::default();
+        theirs.paths.larp_exe = core.clone();
+        theirs.paths.shader_replace = core.parent().unwrap().to_owned();
+        theirs.paths.data_dir = upstream.join("data");
+        theirs.paths.cache_dir = upstream.join("cache");
+        let bytes = serde_json::to_vec(&theirs).unwrap();
+        fs::write(upstream.join("launcher-config.json"), &bytes).unwrap();
+
+        let ours = Config::load(&slim).unwrap();
+        assert_eq!(ours.paths.data_dir, theirs.paths.data_dir);
+        assert_eq!(ours.paths.cache_dir, theirs.paths.cache_dir);
+        assert_ne!(ours.paths.larp_exe, core);
+        assert!(ours.paths.shader_replace.as_os_str().is_empty());
+        // Upstream's own settings are only read.
+        assert_eq!(fs::read(upstream.join("launcher-config.json")).unwrap(), bytes);
+        // A portable folder does not look for them.
+        assert!(from_upstream(&temp.path().join("portable")).is_none());
+    }
 
     #[test]
     fn runner_check_uses_both_selected_and_resolved_names() {
@@ -838,5 +915,33 @@ mod tests {
             None,
             "an unset directory never resolves against the working directory"
         );
+    }
+
+    #[test]
+    fn memory_budgets_reject_gb_typos_and_migrate_legacy_small_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::initial(dir.path());
+        config.launch.card_budget = Some(8);
+        assert!(config.validate().is_err());
+        config.launch.card_budget = Some(511);
+        assert!(config.validate().is_err());
+        config.launch.card_budget = Some(512);
+        assert!(config.validate().is_ok());
+
+        config.launch.stream_budget = Some(12);
+        assert!(config.validate().is_err());
+        config.launch.stream_budget = Some(3977);
+        assert!(config.validate().is_ok());
+
+        // Existing launcher-config.json with a saved small value (e.g. `8`)
+        // resets to None (Default) on load so the user auto-recovers.
+        fs::write(
+            dir.path().join("launcher-config.json"),
+            r#"{"launch": {"cardBudget": 8, "streamBudget": 16}}"#,
+        )
+        .unwrap();
+        let loaded = Config::load(dir.path()).unwrap();
+        assert_eq!(loaded.launch.card_budget, None);
+        assert_eq!(loaded.launch.stream_budget, None);
     }
 }

@@ -51,6 +51,8 @@ class LauncherState {
   updateRevision = 0
   updateProgress: UpdateProgress | undefined
   dismissedVersion = ''
+  /** The other build's release already shown in the update menu. */
+  seenOther = ''
   packages: Package[] = []
   runtimesChecked = false
   runtimeRequest = 0

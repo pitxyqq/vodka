@@ -7,7 +7,14 @@ const FIRST_PAIRED_BUILD: &str = "0.4.15";
 
 fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
-    (tag == format!("v{}.{}.{}", version.major, version.minor, version.patch)).then_some(version)
+    let core = format!("v{}.{}.{}", version.major, version.minor, version.patch);
+    (tag == core || slim_number(&version.pre).is_some_and(|n| tag == format!("{core}-slim.{n}"))).then_some(version)
+}
+
+/// vodka-slim releases are `vX.Y.Z-slim.N`: upstream's version and this
+/// fork's own count. Other pre-releases (`-beta.1`, `-rc.2`) are not offered.
+fn slim_number(pre: &str) -> Option<u32> {
+    pre.strip_prefix("slim.")?.parse().ok()
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
@@ -37,7 +44,7 @@ pub(super) fn response_text(response: reqwest::blocking::Response, limit: u64) -
 fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
     let client = http_client(Duration::from_secs(20))?;
     let mut request = client.get(format!("{}{suffix}", source.api()));
-    if source == Source::GitHub {
+    if source != Source::Mirror {
         request = request
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28");
@@ -58,9 +65,15 @@ fn fetch<T: DeserializeOwned>(source: Source, suffix: &str) -> Result<T> {
 }
 
 fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
+    ensure!(!release.prerelease, "Expected a stable release");
+    any_info(source, release, requested)
+}
+
+/// [`info`] for a full release or a test build (a GitHub pre-release).
+fn any_info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Result<UpdateInfo> {
     let tag = release.tag_name.as_str();
     ensure!(
-        !release.draft && !release.prerelease && stable(tag).is_some(),
+        !release.draft && stable(tag).is_some_and(|v| source != Source::Main || v.pre.is_empty()),
         "Expected a stable release"
     );
     if let Some(expected) = requested {
@@ -112,24 +125,67 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
         asset_size: Some(zip.size),
         checksums_url: Some(sums.browser_download_url.clone()),
         source: source.name().to_owned(),
+        main: source == Source::Main,
+        other: None,
     })
 }
 
-pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
-    let suffix = match tag {
-        Some(tag) => {
-            ensure!(stable(tag).is_some(), "Invalid release tag");
-            format!("/tags/{tag}")
-        }
-        None => "/latest".to_owned(),
+pub(super) fn release(source: Source, tag: &str) -> Result<UpdateInfo> {
+    ensure!(stable(tag).is_some(), "Invalid release tag");
+    info(source, fetch(source, &format!("/tags/{tag}"))?, Some(tag))
+}
+
+/// The release to offer as an update.
+pub(super) fn newest(source: Source) -> Result<UpdateInfo> {
+    pick(source, fetch(source, list_suffix(source))?, CURRENT_VERSION)
+        .context("No release with a download was found")
+}
+
+/// Main VODKA's newest full release, next to the `installed` one of theirs or,
+/// without one, to the upstream version this fork's release is based on.
+pub(super) fn newest_main(installed: Option<&str>) -> Result<UpdateInfo> {
+    pick_main(fetch(Source::Main, list_suffix(Source::Main))?, installed)
+        .context("No release with a download was found")
+}
+
+fn pick_main(releases: Vec<GitHubRelease>, installed: Option<&str>) -> Option<UpdateInfo> {
+    let mut newest = releases
+        .into_iter()
+        .filter_map(|r| info(Source::Main, r, None).ok())
+        .max_by_key(|i| parse_semver(&i.latest_version))?;
+    let based_on = CURRENT_VERSION.split('-').next().unwrap_or_default();
+    newest.update_available = is_newer(installed.unwrap_or(based_on), &newest.latest_version);
+    if let Some(version) = installed {
+        newest.current_version = version.to_owned();
+    }
+    Some(newest)
+}
+
+/// The newest full release. An installed version newer than that is a test
+/// build: it is offered newer test builds too, until a full release catches up.
+/// Releases without the ZIP and its checksum are passed over.
+fn pick(source: Source, releases: Vec<GitHubRelease>, current: &str) -> Option<UpdateInfo> {
+    let (tests, full): (Vec<_>, Vec<_>) = releases.into_iter().partition(|r| r.prerelease);
+    let best = |releases: Vec<GitHubRelease>| {
+        releases
+            .into_iter()
+            .filter_map(|r| any_info(source, r, None).ok())
+            .max_by_key(|i| parse_semver(&i.latest_version))
     };
-    info(source, fetch(source, &suffix)?, tag)
+    let full = best(full);
+    if full.as_ref().is_some_and(|i| !is_newer(&i.latest_version, current)) {
+        return full;
+    }
+    best(tests).into_iter().chain(full).max_by_key(|i| parse_semver(&i.latest_version))
 }
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
-    release(Source::GitHub, Some(tag)).or_else(|github| {
-        release(Source::Mirror, Some(tag)).map_err(|mirror| {
+    release(Source::GitHub, tag).or_else(|github| {
+        if !USE_MIRROR {
+            return Err(github).with_context(|| format!("Could not verify {tag}"));
+        }
+        release(Source::Mirror, tag).map_err(|mirror| {
             anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
         })
     })
@@ -147,16 +203,22 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
     versions.into_values().rev().collect()
 }
 
-fn list(source: Source) -> Result<Vec<UpdateInfo>> {
-    let suffix = match source {
-        Source::GitHub => "?per_page=100",
+fn list_suffix(source: Source) -> &'static str {
+    match source {
+        Source::GitHub | Source::Main => "?per_page=100",
         Source::Mirror => "?limit=100",
-    };
-    Ok(eligible(source, fetch(source, suffix)?))
+    }
+}
+
+fn list(source: Source) -> Result<Vec<UpdateInfo>> {
+    Ok(eligible(source, fetch(source, list_suffix(source))?))
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
     list(Source::GitHub).or_else(|github| {
+        if !USE_MIRROR {
+            return Err(github).context("Could not list releases");
+        }
         list(Source::Mirror).map_err(|mirror| {
             anyhow!("Could not list releases. GitHub: {github:#}. Mirror: {mirror:#}")
         })
@@ -198,7 +260,11 @@ pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
-    let version = rollback_version(tag)?;
+    verify_version(&rollback_version(tag)?, core, launcher).with_context(|| format!("Checking {tag}"))
+}
+
+/// The launcher and the runner are one build, of this version.
+pub(super) fn verify_version(version: &SemVer, core: &[u8], launcher: &[u8]) -> Result<()> {
     ensure!(
         build_stamp(core)? == build_stamp(launcher)?,
         "Launcher and runner builds do not match"
@@ -217,7 +283,10 @@ pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()>
         launcher.iter().enumerate().any(|(i, byte)| *byte == 0xbd
             && launcher[..i].ends_with(key)
             && launcher[i..].starts_with(&fixed)),
-        "Downloaded launcher does not report version {tag}"
+        "Downloaded launcher does not report version {}.{}.{}",
+        version.major,
+        version.minor,
+        version.patch
     );
     Ok(())
 }
@@ -262,6 +331,98 @@ mod tests {
             assert!(rollback_version(tag).is_err(), "{tag}");
         }
         assert!(rollback_version("v0.4.15").is_ok());
+    }
+
+    #[test]
+    fn slim_releases_are_stable_and_ordered_between_upstream_versions() {
+        for tag in ["v0.5.0-slim.1", "v0.5.0-slim.12"] {
+            assert!(stable(tag).is_some(), "{tag}");
+            assert!(info(Source::GitHub, fixture(Source::GitHub, tag), Some(tag)).is_ok(), "{tag}");
+        }
+        for tag in ["v0.5.0-slim", "v0.5.0-slim.", "v0.5.0-slim.01", "v0.5.0-slim.1.2", "v0.5.0-slim.x", "v0.5.0-rc.1"] {
+            assert!(stable(tag).is_none(), "{tag}");
+        }
+        assert!(is_newer("0.7.6-slim.2", "0.7.6-slim.10"));
+        assert!(is_newer("0.7.6-slim.9", "0.7.7-slim.1"));
+        assert!(!is_newer("0.7.6-slim.2", "0.7.6-slim.2"));
+    }
+
+    #[test]
+    fn test_builds_are_offered_only_to_someone_already_on_one() {
+        let source = Source::GitHub;
+        let releases = || {
+            let mut list: Vec<_> = ["v0.7.6-slim.4", "v0.7.6-slim.3", "v0.7.6-slim.2", "v0.7.6-slim.1"]
+                .map(|tag| fixture(source, tag))
+                .into();
+            list[0].prerelease = true;
+            list[1].prerelease = true;
+            list
+        };
+        let offered = |releases, current| pick(source, releases, current).map(|i| i.latest_version);
+        // On a full release, or one older than the newest: full releases only.
+        assert_eq!(offered(releases(), "0.7.6-slim.1").as_deref(), Some("0.7.6-slim.2"));
+        assert_eq!(offered(releases(), "0.7.6-slim.2").as_deref(), Some("0.7.6-slim.2"));
+        // On a test build: the newest of both, then the full release that follows it.
+        assert_eq!(offered(releases(), "0.7.6-slim.3").as_deref(), Some("0.7.6-slim.4"));
+        assert_eq!(offered(releases(), "0.7.6-slim.4").as_deref(), Some("0.7.6-slim.4"));
+        let mut caught_up = releases();
+        caught_up.push(fixture(source, "v0.7.6-slim.5"));
+        assert_eq!(offered(caught_up, "0.7.6-slim.4").as_deref(), Some("0.7.6-slim.5"));
+        // slim.1 and slim.2 without a ZIP, as slim.1 was published: no error for a tester.
+        let mut no_zip = releases();
+        no_zip[2].assets.remove(0);
+        no_zip[3].assets.remove(0);
+        assert_eq!(offered(no_zip, "0.7.6-slim.3").as_deref(), Some("0.7.6-slim.4"));
+        let mut draft = releases();
+        draft[0].draft = true;
+        assert_eq!(offered(draft, "0.7.6-slim.3").as_deref(), Some("0.7.6-slim.3"));
+        assert_eq!(offered(Vec::new(), "0.7.6-slim.3"), None);
+        // Going back to an older version still lists full releases only.
+        assert!(info(source, releases().remove(0), None).is_err());
+    }
+
+    #[test]
+    fn main_vodka_comes_from_upstream_and_only_as_a_full_release() {
+        let source = Source::Main;
+        assert_eq!(source.api(), format!("https://api.github.com/repos/{MAIN_REPO}/releases"));
+        let list = || -> Vec<_> {
+            let mut list: Vec<_> = ["v0.7.6", "v0.7.10", "v0.7.9", "v0.8.0"].map(|tag| fixture(source, tag)).into();
+            list[3].prerelease = true;
+            list
+        };
+        // Not on it yet: news only once it is past the version this fork is based on.
+        let based_on = format!("v{}", CURRENT_VERSION.split('-').next().unwrap());
+        for (tag, news) in [("v0.5.0", false), (based_on.as_str(), false), ("v999.0.0", true)] {
+            let first = pick_main(vec![fixture(source, tag)], None).unwrap();
+            assert_eq!((first.update_available, first.main), (news, true), "{tag}");
+            assert_eq!(first.current_version, CURRENT_VERSION);
+        }
+        // On it: compared with their installed version, not with this launcher.
+        let update = pick_main(list(), Some("0.7.6")).unwrap();
+        assert!(update.update_available);
+        assert_eq!((update.current_version.as_str(), update.latest_version.as_str()), ("0.7.6", "0.7.10"));
+        assert!(!pick_main(list(), Some("0.7.10")).unwrap().update_available);
+        assert!(pick_main(Vec::new(), None).is_none());
+        // The other build comes along with the installed one's check, or not at all.
+        let own = || info(Source::GitHub, fixture(Source::GitHub, "v0.7.6-slim.1"), None).unwrap();
+        let both = with_other(own(), pick_main(list(), None));
+        assert!(!both.main && both.other.is_some_and(|o| o.main && o.latest_version == "0.7.10"));
+        assert!(with_other(own(), None).other.is_none());
+        // Neither repository's releases pass as the other's.
+        assert!(pick_main(vec![fixture(source, "v0.7.6-slim.1")], None).is_none());
+        assert!(pick_main(vec![fixture(Source::GitHub, "v0.7.6")], None).is_none());
+        assert!(pick(Source::GitHub, list(), "0.7.6").is_none());
+    }
+
+    #[test]
+    fn updates_only_ever_come_from_this_fork() {
+        assert!(!USE_MIRROR);
+        assert_eq!(Source::GitHub.api(), format!("https://api.github.com/repos/{REPO}/releases"));
+        assert_eq!(Source::GitHub.page(), "https://github.com/pitxyqq/vodka-slim/releases");
+        // An upstream release under the same tag is refused.
+        let mut upstream = fixture(Source::GitHub, "v0.5.0");
+        upstream.html_url = "https://github.com/skuza-oss/vodka/releases/tag/v0.5.0".into();
+        assert!(info(Source::GitHub, upstream, None).is_err());
     }
 
     #[test]
@@ -324,7 +485,7 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "html_url":"https://github.com/pitxyqq/vodka-slim/releases/tag/v0.5.0"
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;
@@ -341,11 +502,18 @@ mod tests {
     #[test]
     #[ignore = "Live read-only request to both release hosts"]
     fn official_history_and_mirror_tags_are_usable() {
-        for source in [Source::GitHub, Source::Mirror] {
+        let both = check(Path::new("")).unwrap();
+        let other = both.other.unwrap();
+        println!("check: v{}, other v{} (newer: {})", both.latest_version, other.latest_version, other.update_available);
+        let main = newest_main(None).unwrap();
+        println!("main VODKA: v{} from {}", main.latest_version, main.asset_url.unwrap());
+        for source in [Source::GitHub] {
+            let offered = newest(source).unwrap();
+            println!("{source:?}: v{} would be offered {}", CURRENT_VERSION, offered.latest_version);
             let history = list(source).unwrap();
             let first = history.first().expect("no eligible versions");
             let tag = format!("v{}", first.latest_version);
-            let exact = release(source, Some(&tag)).unwrap();
+            let exact = release(source, &tag).unwrap();
             assert_eq!(first.asset_url, exact.asset_url);
             assert_eq!(first.checksums_url, exact.checksums_url);
             assert_eq!(first.asset_size, exact.asset_size);

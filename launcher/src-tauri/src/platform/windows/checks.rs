@@ -203,8 +203,8 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
 pub(crate) fn nvprofile_check(code: Option<i32>) -> Check {
     let title = "NVIDIA shader cache profile";
     match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets)."),
-        Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The NVIDIA shader heap setting is enabled for vodka.exe."),
+        Some(2) => Check::new("nvprofile", title, Status::Warn, "The NVIDIA shader heap setting is disabled for vodka.exe.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
     }
@@ -214,14 +214,20 @@ pub(crate) fn nvprofile_check(code: Option<i32>) -> Check {
 // case-insensitively without a round trip through the console code page.
 #[cfg(windows)]
 pub(crate) fn gpu_pref_value(exe: &Path) -> Result<String> {
+    user_string(GPU_PREFS_SUBKEY, exe.as_os_str())
+}
+
+/// A REG_SZ under HKEY_CURRENT_USER, empty if there is none.
+#[cfg(windows)]
+fn user_string(subkey: &str, name: impl AsRef<std::ffi::OsStr>) -> Result<String> {
     use windows::Win32::{
         Foundation::ERROR_FILE_NOT_FOUND,
         System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
     };
     use windows::core::HSTRING;
 
-    let key = HSTRING::from(GPU_PREFS_SUBKEY);
-    let name = HSTRING::from(exe.as_os_str());
+    let key = HSTRING::from(subkey);
+    let name = HSTRING::from(name.as_ref());
     let mut size = 0u32;
     // SAFETY: both names are NUL-terminated. No data buffer on the size query.
     let status = unsafe {
@@ -281,18 +287,48 @@ pub(crate) fn high_performance_value(current: &str) -> String {
 
 #[cfg(windows)]
 pub(crate) fn set_gpu_pref_high(exe: &Path) -> Result<()> {
+    let value = high_performance_value(&gpu_pref_value(exe)?);
+    set_user_string(GPU_PREFS_SUBKEY, exe.as_os_str(), &value)
+}
+
+/// What `scripts/vodka-setup.nsi` registers for Windows' list of apps.
+const UNINSTALL_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\vodka-slim";
+
+/// The launcher's own updates replace the files, not the installer's entry in
+/// Windows' list of apps, which kept showing the version first installed.
+/// Only for the copy the installer made, not a ZIP extracted elsewhere.
+#[cfg(windows)]
+pub(crate) fn refresh_installed_version(launcher: &Path, version: &str) -> Result<bool> {
+    refresh_version_under(UNINSTALL_SUBKEY, launcher, version)
+}
+
+#[cfg(windows)]
+fn refresh_version_under(subkey: &str, launcher: &Path, version: &str) -> Result<bool> {
+    let installed = user_string(subkey, "InstallLocation")?;
+    if installed.is_empty() || user_string(subkey, "DisplayVersion")? == version {
+        return Ok(false);
+    }
+    let here = launcher.parent().context("Missing launcher directory")?.canonicalize()?;
+    if Path::new(&installed).canonicalize().ok() != Some(here) {
+        return Ok(false);
+    }
+    set_user_string(subkey, "DisplayVersion", version)?;
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn set_user_string(subkey: &str, name: impl AsRef<std::ffi::OsStr>, value: &str) -> Result<()> {
     use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
     use windows::core::HSTRING;
 
-    let value = high_performance_value(&gpu_pref_value(exe)?);
     let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
     let size = u32::try_from(std::mem::size_of_val(data.as_slice()))?;
     // SAFETY: names and REG_SZ are NUL-terminated, and size includes the terminator.
     unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
-            &HSTRING::from(GPU_PREFS_SUBKEY),
-            &HSTRING::from(exe.as_os_str()),
+            &HSTRING::from(subkey),
+            &HSTRING::from(name.as_ref()),
             REG_SZ.0,
             Some(data.as_ptr().cast()),
             size,
@@ -790,5 +826,41 @@ mod tests {
         let outer = elevated_powershell_command("Write-Host 'a' \u{2019}b");
         assert!(outer.contains("''a''"), "{outer}");
         assert!(outer.contains("\u{2019}\u{2019}b"), "{outer}");
+    }
+}
+
+#[cfg(test)]
+mod installed_version_tests {
+    use super::*;
+    use windows::{Win32::System::Registry::{HKEY_CURRENT_USER, RegDeleteTreeW}, core::HSTRING};
+
+    struct Key(String);
+    impl Drop for Key {
+        fn drop(&mut self) {
+            // SAFETY: a nul-terminated name of this test's own key.
+            let _ = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&self.0)) };
+        }
+    }
+
+    #[test]
+    fn only_the_installed_copy_updates_its_entry() {
+        let key = Key(format!("Software\\vodka-slim-test-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let (here, other) = (dir.path().join("installed"), dir.path().join("portable"));
+        std::fs::create_dir(&here).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let refresh = |at: &Path| refresh_version_under(&key.0, &at.join("vodka-launcher.exe"), "2").unwrap();
+
+        // Never installed: no entry is made.
+        assert!(!refresh(&here));
+        assert_eq!(user_string(&key.0, "DisplayVersion").unwrap(), "");
+
+        set_user_string(&key.0, "InstallLocation", here.to_str().unwrap()).unwrap();
+        set_user_string(&key.0, "DisplayVersion", "1").unwrap();
+        assert!(!refresh(&other));
+        assert_eq!(user_string(&key.0, "DisplayVersion").unwrap(), "1");
+        assert!(refresh(&here));
+        assert_eq!(user_string(&key.0, "DisplayVersion").unwrap(), "2");
+        assert!(!refresh(&here));
     }
 }
