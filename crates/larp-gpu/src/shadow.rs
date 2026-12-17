@@ -125,7 +125,7 @@ pub(crate) struct Shadow {
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
-    window: bool,
+    pub(crate) window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
@@ -332,7 +332,10 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
+///
+/// `back`: the mover brings a spilled copy to the card
+/// (`crate::cardmem::may_bring_back`).
+fn card_for(size: u64, back: bool, spilled: &mut bool) -> Option<ID3D12Resource> {
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
@@ -343,7 +346,7 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !crate::cardmem::may_place(size) {
+    if !(if back { crate::cardmem::may_bring_back(size) } else { crate::cardmem::may_place(size) }) {
         *spilled = true;
         return None;
     }
@@ -5820,7 +5823,7 @@ fn mirrored_with(start: u64, len: u64, mode: PlaceMode) -> Option<Shadow> {
         mode == PlaceMode::CardOnly,
         mode != PlaceMode::SharedOnly && crate::host::shadow_ram_ok(),
         make_host,
-        || card_for(size, &mut spilled),
+        || card_for(size, mode == PlaceMode::CardOnly, &mut spilled),
         || {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         },

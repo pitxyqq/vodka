@@ -712,7 +712,10 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
     // leak's size: the textures made for placed views, the idle host lists,
     // the pooled allocators and the copies outside buffers.
     let [placed_textures, placed_hosted, placed_bytes] = crate::resource::placed_census();
+    let [given_back, brought_back] = placeline::moved_bytes();
     tracing::info!(
+        copies_to_pc_mb = mb(given_back),
+        copies_to_card_mb = mb(brought_back),
         placed_textures,
         placed_hosted,
         placed_hosted_mb = mb(placed_bytes),
@@ -820,6 +823,41 @@ pub(crate) fn may_place(bytes: u64) -> bool {
 
 fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
     placement_cap(f.budget, upscaler).saturating_sub(f.used.saturating_add(placed))
+}
+
+/// Room for a copy given back to the PC's memory to return to the card, on
+/// a tight one: up to a quarter of the way from the target to the budget,
+/// short of where copies are given back ([`Figures::near_budget`]), so that
+/// one does not go to and fro. The placement line alone never let one
+/// return: in play a tight card is always past it. That line keeps room for
+/// Ray Reconstruction and frame generation, which is in the use already
+/// once one is on; until then it holds.
+fn bring_back_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
+    if !upscaler || f.budget == 0 || f.budget >= SHARE_UNDER {
+        return 0;
+    }
+    let target = f.target();
+    (target + (f.budget - target) / 4).saturating_sub(f.used.saturating_add(placed))
+}
+
+fn bring_back_room() -> u64 {
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    refresh_look(&mut look);
+    look.figures.map_or(0, |f| bring_back_room_since(f, look.placed, upscaler_on()))
+}
+
+/// [`may_place`] for a copy the mover brings to the card.
+pub(crate) fn may_bring_back(bytes: u64) -> bool {
+    if may_place(bytes) {
+        return true;
+    }
+    let mut look = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(f) = look.figures else { return false };
+    if bytes > bring_back_room_since(f, look.placed, upscaler_on()) {
+        return false;
+    }
+    look.placed += bytes;
+    true
 }
 
 /// What the copies leave on a card under [`SHARE_UNDER`] for Ray
@@ -1159,6 +1197,21 @@ mod tests {
         let big = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
         assert_eq!(big.target(), 16 * GIB - (16 * GIB / 32).max(MARGIN_LEAST));
         assert_eq!(big.reserve(), (16 * GIB / 16).clamp(RESERVE_LEAST, RESERVE_MOST));
+    }
+
+    #[test]
+    fn a_copy_given_back_can_return_below_where_copies_are_given_back() {
+        let f = |used: u64| Figures { budget: 6687 << 20, system: 6687 << 20, used: used << 20 };
+        assert_eq!(placement_room_since(f(5900), 0, true), 0, "the placement line alone has no room in play");
+        let room = bring_back_room_since(f(5900), 0, true);
+        assert!(room > 64 << 20);
+        let full = Figures { used: f(5900).used + room, ..f(5900) };
+        assert_eq!(bring_back_room_since(full, 0, true), 0);
+        assert!(!full.near_budget(), "what returned is not given back at once");
+        assert_eq!(bring_back_room_since(f(5900), room, true), 0, "copies admitted since the look count");
+        assert_eq!(bring_back_room_since(f(5900), 0, false), 0, "room is kept until an upscaler is on");
+        let large = Figures { budget: 15 * GIB, system: 15 * GIB, used: GIB };
+        assert_eq!(bring_back_room_since(large, 0, true), 0);
     }
 
     #[test]
