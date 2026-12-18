@@ -1,6 +1,6 @@
 Upstream VODKA v0.7.7 with fixes for 8 GB and smaller cards: less VRAM held idle, and steadier texture detail. Everything else in the game is upstream's.
 
-> **This is a test build.** It passes the automated tests. Its changes come from play tests of slim.2 and slim.3 on an RTX 5060 8 GB, but slim.4 itself has not been played yet. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and use **Try main VODKA** in the launcher.
+> **This is a test build.** It passes the automated tests. Its changes come from play tests of slim.2 and slim.3 on an RTX 5060 8 GB, but slim.4 and slim.5 have not been played yet. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and use **Try main VODKA** in the launcher.
 
 ## Download
 
@@ -9,7 +9,15 @@ Upstream VODKA v0.7.7 with fixes for 8 GB and smaller cards: less VRAM held idle
 
 On first start, choose your game folder and install the recommended files under **Runtimes**. You need your own copy of the game: no game files are included. If upstream VODKA is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Runtimes are installed separately.
 
-## What's new in slim.4
+## What's new in slim.5
+
+- **vodka.exe or larp.exe beside Play:** a switch next to the Play button picks which name the game starts under. `larp.exe` lets clip recorders such as Medal recognize the game. It is the same option as **Run as larp.exe for Clip Recorders** in Settings → Game, and it locks while the game runs.
+- **The choice belongs to this PC:** changing it no longer creates a new settings profile, and switching or sharing profiles leaves it as it is.
+
+The game itself is the same as slim.4.
+
+## From slim.4
+
 
 In an hour of slim.3 on an RTX 5060 8 GB, the card held about 6.4 GB. About 3.6 GB of that is the driver, DLSS and frame generation, and what the game loads whole, which VODKA can't lower. slim.4 cuts what it can:
 

@@ -81,6 +81,7 @@ fn portable_launch<'de, D: serde::Deserializer<'de>>(input: D) -> Result<LaunchO
         "gameLanguage",
         "disableNativeMods",
         "autoMinimize",
+        "recordingAlias",
         "gpuCrashDiagnostics",
     ] {
         fields.remove(local_key);
@@ -475,6 +476,7 @@ mod tests {
         config.launch.game_language = "fr-FR".into();
         config.launch.disable_native_mods = true;
         config.launch.auto_minimize = false;
+        config.launch.recording_alias = true;
         config.launch.gpu_crash_diagnostics = true;
         let (mut config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
         config.launch.mip_bias = Some(-0.5);
@@ -489,6 +491,7 @@ mod tests {
         assert_eq!(shared["launch"]["gameLanguage"], "auto");
         assert_eq!(shared["launch"]["disableNativeMods"], false);
         assert_eq!(shared["launch"]["autoMinimize"], true);
+        assert!(shared["launch"].get("recordingAlias").is_none_or(|v| v == false));
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
         shared["launch"]["mfgUnlocker"] = serde_json::json!("Z:\\untrusted.dll");
         shared["launch"]["ultimateEdition"] = false.into();
@@ -505,6 +508,7 @@ mod tests {
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
+        assert!(config.launch.recording_alias, "the larp.exe choice belongs to this PC");
         assert!(
             config.profiles["Mine"]
                 .launch
@@ -515,6 +519,7 @@ mod tests {
         config.profiles.get_mut("Mine").unwrap().launch.mfg_unlocker = "stale.dll".into();
         let (config, _) = edit(base, config, Action::Select("Mine".into())).unwrap();
         assert!(!config.launch.vsync);
+        assert!(config.launch.recording_alias);
         assert_eq!(config.launch.mip_bias, Some(-0.5));
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);

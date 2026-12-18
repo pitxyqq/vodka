@@ -22,6 +22,11 @@ function actionbar(): string {
     <label id="play-after-label" hidden>
       <input type="checkbox" id="play-after">${tx('Play when done')}
     </label>
+    <div class="start-as" id="start-as" role="radiogroup" aria-label="${tx('Run as larp.exe for Clip Recorders')}"
+      title="${tx('Lets recorders such as Medal recognize the game. Starts a hard link named larp.exe.')}">
+      <button type="button" role="radio" id="start-as-vodka" data-action="start-as-vodka">vodka.exe</button>
+      <button type="button" role="radio" id="start-as-larp" data-action="start-as-larp">larp.exe</button>
+    </div>
     <div class="launch-group">
       <button type="button" class="btn primary btn-launch" id="topbar-launch" data-action="topbar-launch" disabled>
         ${icons.play}<span>${tx('Play')}</span>
@@ -95,6 +100,16 @@ function updateActionbar(): void {
   more.disabled = blocked
   more.classList.toggle('primary', !main.disabled)
   if (active) el('launch-menu')?.hidePopover()
+  // The vodka.exe / larp.exe switch beside Play (`recordingAlias`), locked
+  // while a run started under one of the names is going.
+  const larp = !!state.config?.launch?.recordingAlias
+  for (const [id, on] of [['start-as-vodka', !larp], ['start-as-larp', larp]] as const) {
+    const button = el<HTMLButtonElement>(id)
+    if (!button) continue
+    button.setAttribute('aria-checked', String(on))
+    button.classList.toggle('is-on', on)
+    button.disabled = active || blocked
+  }
   const now = el('launch-now')
   if (now) now.textContent = shadersReady() ? t('Play') : t('Play now (may stutter)')
   el<HTMLButtonElement>('prepare-play')!.disabled = blocked || active || !firstRunReady() || !pathsReady('shaders', state.pathStates)
