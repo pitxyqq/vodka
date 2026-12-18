@@ -1,6 +1,6 @@
 # vodka-slim
 
-> **vodka-slim is being reworked.** Earlier versions are hidden. Its first new version, [v0.7.7-slim.2](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.2), is a test build: main VODKA v0.7.7 with two small fixes. Download it from that page, because the install links below only work for a full release.
+> **vodka-slim is being reworked.** Earlier versions are hidden. The latest new version, [v0.7.7-slim.3](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.3), is a test build: main VODKA v0.7.7 with a few small fixes. Download it from that page, because the install links below only work for a full release.
 
 **[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few tested fixes for long sessions.**
 
@@ -58,9 +58,16 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 
 Everything else is upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7), unchanged.
 
-1. **Near textures come back sooner.** When VRAM runs short, VODKA blurs distant textures first and near ones last. On an 8 GB card it could keep near textures blurred for minutes after the memory was free again. Now they recover in about half the time. This change is offered to upstream as [#3040](https://github.com/skuza-oss/vodka/pull/3040).
-2. **No running out of descriptor slots in long sessions.** v0.7.7 could keep taking new slots in busy scenes until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). On the test PC, a 2-hour session reached 75%. This is upstream's open fix [#3999](https://github.com/skuza-oss/vodka/pull/3999) by HombaGay420, included early.
+1. **Near textures come back sooner, and steadily.** When VRAM runs short, VODKA blurs distant textures first and near ones last. On an 8 GB card it could keep near textures blurred for minutes after the memory was free again. Now they recover in about half the time. A lowering that the game's own refill undoes within 40 seconds makes the next one wait longer, so texture detail doesn't swing up and down every few seconds. The first part is offered to upstream as [#3040](https://github.com/skuza-oss/vodka/pull/3040).
+2. **Fewer dropped draws from running out of descriptor slots.** v0.7.7 could take new slots in busy scenes until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). Two of upstream's open fixes are included early: [#3999](https://github.com/skuza-oss/vodka/pull/3999) by HombaGay420 and [#4007](https://github.com/skuza-oss/vodka/pull/4007) by Htaie. A very busy scene can still run out for a moment.
 3. **The launcher** updates from this repository, and can switch to main VODKA and back.
+
+<details>
+<summary>Added in v0.7.7-slim.3</summary>
+
+From a 3 h 46 min play test of slim.2 on an RTX 5060 8 GB: FPS and stutters were the same as upstream with the same settings, and near textures stayed sharp more of the time. Two things are fixed. The pressure on textures changed 387 times in that session (30-60 on upstream), and it now settles. Once, a jump from 2,000 to 10,000 draws a frame found no run of free descriptor slots; upstream's [#4007](https://github.com/skuza-oss/vodka/pull/4007) wastes fewer of them.
+
+</details>
 
 <details>
 <summary>Added in v0.7.7-slim.2</summary>
