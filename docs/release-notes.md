@@ -1,6 +1,6 @@
 Upstream VODKA v0.7.7 with fixes for 8 GB and smaller cards: less VRAM held idle, and steadier texture detail. Everything else in the game is upstream's.
 
-> **Played on one PC so far** (RTX 5060 8 GB, Series S profile). In the first two hours of one session, texture detail was at full 61% of the time (45% on slim.3, 10% on main VODKA v0.7.7) and the card held about 6.4 GB on average. In equally busy scenes FPS was about the same as slim.3. The sessions covered different scenes, so treat these as a guide. An earlier session that day **crashed once** after 16 minutes, inside the game's own code and with mods loaded; the cause is not known. If it crashes for you, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and use **Try main VODKA** in the launcher.
+> **Played on one PC so far** (RTX 5060 8 GB, Series S profile). In the first two hours of one session, texture detail was at full 61% of the time (45% on slim.3, 10% on main VODKA v0.7.7) and the card held about 6.4 GB on average. In equally busy scenes FPS was about the same as slim.3. The sessions covered different scenes, so treat these as a guide. If it crashes for you, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and use **Try main VODKA** in the launcher.
 
 ## Download
 
