@@ -423,22 +423,39 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// mapping (`intermapRegisterDmaMapping: Failed to insert new mapping node`,
 /// then the run dies, sometimes with the PC): on an RTX 3080 12 GB, driver
 /// 620.73, a budget of 5000 MB had three of five runs end so, 3000 MB none.
-fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool) -> u64 {
+///
+/// vodka-slim: under [`SMALL_CARD`] of budget a quarter instead of a
+/// third. On an RTX 5060 8 GB some 3.6 GB of the card never moves
+/// (driver, upscaler and frame generation, textures loaded whole, the
+/// alias pool); a card with a budget under 6 GiB has less than 2.5 GB left
+/// for everything the title streams, and the title's own category fitting
+/// drops its lowest-priority owners first, where the layer's pressure
+/// thins every texture alike. `capped`: the launch set a lower card budget
+/// (`--card-budget`, the launcher's video memory limit), which is followed
+/// on a card of any size.
+fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_wine: bool, capped: bool) -> u64 {
     if asked != 0 {
         return asked;
     }
     if physical == 0 {
         return 0;
     }
-    let third = (process_budget.min(physical) / 3) & !0xFFFF;
+    let budget = process_budget.min(physical);
+    let third = (budget / 3) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
     }
-    if physical >= (10 << 30) {
+    if physical >= (10 << 30) && !capped {
         return 0;
+    }
+    if budget != 0 && budget < SMALL_CARD {
+        return (budget / 4) & !0xFFFF;
     }
     third
 }
+
+/// The budget under which [`auto_category_target`] takes a quarter.
+const SMALL_CARD: u64 = 6 << 30;
 
 /// [`auto_category_target`]'s most on a discrete NVIDIA card under Wine.
 const NVIDIA_WINE_MOST: u64 = 3000 << 20;
@@ -471,7 +488,8 @@ fn lower_categories() {
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     // Apply PR #746 only to a discrete NVIDIA adapter under Wine.
     let nvidia_wine = physical != 0 && crate::vendor::policy().limit_pager_budget;
-    let asked = auto_category_target(asked, process, physical, nvidia_wine);
+    let capped = crate::cardmem::figures().is_some_and(|f| f.budget < f.system);
+    let asked = auto_category_target(asked, process, physical, nvidia_wine, capped);
     if asked == 0 {
         return;
     }
@@ -2393,28 +2411,44 @@ mod tests {
     #[test]
     fn auto_category_target_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
-        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false), 0);
-        assert_eq!(auto_category_target(0, 0, 0, false), 0);
-        assert_eq!(auto_category_target(0, 8 << 30, 0, false), 0);
+        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false, false), 2000 * MIB);
+        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false, false), 2000 * MIB);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false, false), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false, false), 2 << 30);
+        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false, false), 0);
+        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false, false), 0);
+        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false, false), 0);
+        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, false, false), 0);
+        assert_eq!(auto_category_target(0, 0, 0, false, false), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 0, false, false), 0);
+    }
+
+    #[test]
+    fn auto_category_target_takes_a_quarter_on_small_cards_and_follows_a_launch_cap() {
+        const MIB: u64 = 1 << 20;
+        // A 6 GB card (about 5.2 GB of budget) and a 5 GB card: a quarter.
+        assert_eq!(auto_category_target(0, 5226 * MIB, 6 << 30, false, false), ((5226 * MIB) / 4) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 4400 * MIB, 5 << 30, false, false), ((4400 * MIB) / 4) & !0xFFFF);
+        // An 8 GB card stays at a third.
+        assert_eq!(auto_category_target(0, 7127 * MIB, 8 << 30, false, false), ((7127 * MIB) / 3) & !0xFFFF);
+        // A 16 GB card capped at 4400 MB by the launch is treated as that card.
+        assert_eq!(auto_category_target(0, 4400 * MIB, 16 << 30, false, true), ((4400 * MIB) / 4) & !0xFFFF);
+        // Not capped: unchanged.
+        assert_eq!(auto_category_target(0, 4400 * MIB, 16 << 30, false, false), 0);
+        // An asked stream budget still wins.
+        assert_eq!(auto_category_target(2000 * MIB, 4400 * MIB, 5 << 30, false, true), 2000 * MIB);
     }
 
     #[test]
     fn auto_category_target_on_nvidia_under_wine_is_a_third_at_most_3000_mb() {
         const MIB: u64 = 1 << 20;
         // An asked-for target still stands.
-        assert_eq!(auto_category_target(5000 * MIB, 10 << 30, 12 << 30, true), 5000 * MIB);
+        assert_eq!(auto_category_target(5000 * MIB, 10 << 30, 12 << 30, true, false), 5000 * MIB);
         // Any card size: a third, at most 3000 MB.
-        assert_eq!(auto_category_target(0, 10302 * MIB, 12 << 30, true), 3000 * MIB);
-        assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
-        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 0, 0, true), 0);
+        assert_eq!(auto_category_target(0, 10302 * MIB, 12 << 30, true, false), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true, false), 3000 * MIB);
+        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true, false), ((7 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 0, 0, true, false), 0);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

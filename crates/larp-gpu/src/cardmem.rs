@@ -147,9 +147,18 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`]; under
+    /// [`SHARE_UNDER`] a thirty-second, at least [`RESERVE_LEAST_TIGHT`].
+    /// (vodka-slim: an RTX 5060 8 GB held 378 MB free in the layer's heaps
+    /// on average over an hour of play at a reserve of 420 MB; on a card
+    /// that small the room is worth more as textures than as heaps not yet
+    /// made.)
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.budget < SHARE_UNDER {
+            (self.budget / 32).clamp(RESERVE_LEAST_TIGHT, RESERVE_MOST)
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 }
 
@@ -161,6 +170,7 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_LEAST_TIGHT: u64 = 128 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -933,6 +943,18 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_card_under_ten_gb_keeps_half_the_free_heap_room() {
+        let f = |budget: u64| Figures { budget, system: budget, used: 0 };
+        // RTX 5060 8 GB: 7127 MB budget, 222 MB held free instead of 445.
+        assert_eq!(f(7127 << 20).reserve(), (7127 << 20) / 32);
+        // A 5 GB budget would go under the floor: the floor holds.
+        assert_eq!(f(4000 << 20).reserve(), RESERVE_LEAST_TIGHT);
+        // From ten GB on, as before.
+        assert_eq!(f(12 << 30).reserve(), (12 << 30) / 16);
+        assert_eq!(f(24 << 30).reserve(), RESERVE_MOST);
+    }
 
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.

@@ -1,6 +1,6 @@
 # vodka-slim
 
-> **vodka-slim is being reworked.** Earlier versions are hidden. The latest new version, [v0.7.7-slim.3](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.3), is a test build: main VODKA v0.7.7 with a few small fixes. Download it from that page, because the install links below only work for a full release.
+> **vodka-slim is being reworked.** Earlier versions are hidden. The latest new version, [v0.7.7-slim.4](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.4), is a test build: main VODKA v0.7.7 with fixes that use less VRAM. Download it from that page, because the install links below only work for a full release.
 
 **[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few tested fixes for long sessions.**
 
@@ -60,7 +60,23 @@ Everything else is upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releas
 
 1. **Near textures come back sooner, and steadily.** When VRAM runs short, VODKA blurs distant textures first and near ones last. On an 8 GB card it could keep near textures blurred for minutes after the memory was free again. Now they recover in about half the time. A lowering that the game's own refill undoes within 40 seconds makes the next one wait longer, so texture detail doesn't swing up and down every few seconds. The first part is offered to upstream as [#3040](https://github.com/skuza-oss/vodka/pull/3040).
 2. **Fewer dropped draws from running out of descriptor slots.** v0.7.7 could take new slots in busy scenes until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). Two of upstream's open fixes are included early: [#3999](https://github.com/skuza-oss/vodka/pull/3999) by HombaGay420 and [#4007](https://github.com/skuza-oss/vodka/pull/4007) by Htaie. A very busy scene can still run out for a moment.
-3. **The launcher** updates from this repository, and can switch to main VODKA and back.
+3. **Less VRAM held for nothing.** Copies of game buffers are packed on 4 KB instead of 64 KB where the driver allows it, from upstream's open [#3758](https://github.com/skuza-oss/vodka/pull/3758) by SlickAmogus (728 → 396 MB on their 8 GB card). Cards under 10 GB keep half as much empty space in the texture heaps (about 220 MB less on an 8 GB card). On cards with a budget under 6 GB, the game is asked to stream a quarter of the card's memory instead of a third.
+4. **The launcher** updates from this repository, and can switch to main VODKA and back.
+
+<details>
+<summary>Added in v0.7.7-slim.4</summary>
+
+From an hour of slim.3 on an RTX 5060 8 GB: the card held about 6.4 GB in play. About 3.6 GB of that can't be lowered from inside VODKA: the driver, DLSS and frame generation, textures the game loads whole, and its render targets. slim.4 goes after the rest:
+
+- **Upstream's [#3758](https://github.com/skuza-oss/vodka/pull/3758):** buffer copies packed on 4 KB, about 330 MB less on an 8 GB card. `LARP_TIGHT_ALIGNMENT=0` turns it off.
+- **Less empty heap space on cards under 10 GB:** a thirty-second of the budget instead of a sixteenth, about 220 MB less on an 8 GB card.
+- **Small cards stream less:** under 6 GB of budget, the game's streaming target is a quarter of it instead of a third, so the game drops its least important textures first.
+- **Try a smaller card on yours:** set **Video memory limit** in the launcher to 4400 (a 5 GB card) or 5200 (6 GB). Streaming and texture detail now follow that limit on a card of any size.
+- Two more of upstream's open fixes: [#4020](https://github.com/skuza-oss/vodka/pull/4020) by Htaie (restores missing mip levels of a texture) and [#4159](https://github.com/skuza-oss/vodka/pull/4159) by akaydesu.
+
+On 8 GB that is about half a GB more room for textures, so near textures should stay sharp more of the time. A 5 GB card will need lower game settings than ultra: VODKA can't shrink what the driver and the game itself hold.
+
+</details>
 
 <details>
 <summary>Added in v0.7.7-slim.3</summary>
