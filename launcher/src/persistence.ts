@@ -41,6 +41,7 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
     'gameLanguage',
     'disableNativeMods',
     'autoMinimize',
+    'recordingAlias',
     'gpuCrashDiagnostics',
   ])
   if (state.config.activeProfile === 'Default' && Object.keys(state.boot.defaultLaunch)

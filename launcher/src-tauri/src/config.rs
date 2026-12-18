@@ -135,6 +135,7 @@ impl LaunchOptions {
             game_language: defaults.game_language,
             disable_native_mods: defaults.disable_native_mods,
             auto_minimize: defaults.auto_minimize,
+            recording_alias: defaults.recording_alias,
             gpu_crash_diagnostics: defaults.gpu_crash_diagnostics,
             ..self.clone()
         }
@@ -151,6 +152,7 @@ impl LaunchOptions {
             game_language: local.game_language.clone(),
             disable_native_mods: local.disable_native_mods,
             auto_minimize: local.auto_minimize,
+            recording_alias: local.recording_alias,
             gpu_crash_diagnostics: local.gpu_crash_diagnostics,
             ..self.clone()
         }

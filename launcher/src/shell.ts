@@ -21,6 +21,7 @@ import {
   resetActiveSettingsTab,
   resetSetting,
   selectSettingsSection,
+  setLaunchOptionValue,
   syncSettingsCounts,
   settingsPage,
 } from './pages/settings'
@@ -494,6 +495,14 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       if (!state.ready || isBusyProcess()) return
       await launchProcess('shaders', true)
       break
+    case 'start-as-vodka':
+    case 'start-as-larp': {
+      const larp = name === 'start-as-larp'
+      if (state.process?.active || state.config.launch.recordingAlias === larp) return
+      setLaunchOptionValue('recordingAlias', larp)
+      updateActionbar()
+      break
+    }
     case 'hero-play':
     case 'topbar-launch':
       if (state.process?.active) await stopProcess()

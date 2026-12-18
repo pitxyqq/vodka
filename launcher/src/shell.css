@@ -1994,6 +1994,41 @@ html[dir="rtl"] .select-native[data-option="resolution"]:has(option:checked:not(
   margin-inline-start: auto;
 }
 
+/* vodka.exe / larp.exe beside Play: which name the game starts under. */
+.start-as {
+  display: flex;
+  margin-inline-start: auto;
+  padding: 3px;
+  gap: 2px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--fg) 7%, transparent);
+}
+
+.start-as + .launch-group { margin-inline-start: 10px; }
+
+.start-as button {
+  height: 34px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--fg-muted);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  cursor: pointer;
+}
+
+.start-as button.is-on {
+  background: var(--raise);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 25%);
+}
+
+.start-as button:hover:enabled:not(.is-on) { color: var(--fg); }
+.start-as button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.start-as button:disabled { cursor: default; opacity: 0.6; }
+
 .launch-group:has(#launch-more:not([hidden])) .btn-launch {
   border-start-end-radius: 0;
   border-end-end-radius: 0;
