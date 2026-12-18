@@ -65,9 +65,6 @@ pub fn run(
     let shaders = cfg.cache_subdir("shaders")?;
     larp_hle::modules::d3d12x::use_shader_cache(shaders.clone());
     crate::translate::install_startup_journal(shaders, crate::BUILD_ID);
-    // Blobs of earlier builds and drivers that nothing asks for any more go,
-    // in the background. Only the game run does this, not shader preparation.
-    larp_hle::modules::d3d12x::prune_unused_blobs();
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
     // DirectStorage's decoded results, beside the translations.
@@ -152,11 +149,6 @@ pub fn run(
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&with_dlls, policy)?);
-    // SAFETY: this is the private image whose original hash we just computed.
-    // No title thread has started. Refuse to run on a partial installation.
-    if unsafe { larp_loader::install_frame_admission(&hash, image.base())? } {
-        tracing::info!("batch pool: waiting at acquisition, all three return paths enabled");
-    }
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -320,10 +312,6 @@ pub fn run(
     crate::hooks::stream_pager(&hash, image.base(), stream_budget.map(|mb| mb << 20)).map_err(anyhow::Error::msg)?;
     crate::mips::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
     crate::hooks::streamed_final(&hash, image.base());
-    // The water disturbers' order against their rotation (LARP_WATER_DISTURBER_ORDER,
-    // build 1.0.2.1 only), before the title runs.
-    // SAFETY: the mapped title image; no title thread runs yet.
-    unsafe { larp_hle::water_order::install(&hash, image.base(), image.info().size_of_image as usize) };
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());

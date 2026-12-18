@@ -100,84 +100,6 @@ impl Default for GraphicsState {
     }
 }
 
-/// Recent live stream states per creation thread, most recent first.
-/// Keep a few strong references even if replay already supplied the
-/// pending pipeline and the live creation drops its state immediately.
-const RECENT_STATES: usize = 8;
-
-impl GraphicsState {
-    pub(super) fn share_stream(self) -> Arc<Self> {
-        thread_local! {
-            static RECENT: std::cell::RefCell<Vec<Arc<GraphicsState>>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        // Bound the variable part of the retained states as well. Larger
-        // layouts still go through normal pipeline creation.
-        if self.inputs.len() > 32 || self.names.iter().any(|name| name.as_bytes().len() > 64) {
-            return Arc::new(self);
-        }
-        RECENT.with_borrow_mut(|recent| {
-            if let Some(i) = recent.iter().position(|state| self.same_state(state)) {
-                recent[..=i].rotate_right(1);
-                return Arc::clone(&recent[0]);
-            }
-            let state = Arc::new(self);
-            if recent.len() == RECENT_STATES {
-                recent.pop();
-            }
-            recent.insert(0, Arc::clone(&state));
-            state
-        })
-    }
-
-    fn same_state(&self, other: &Self) -> bool {
-        // Compare decoded fields, ignoring padding and the addresses of
-        // owned names. Preserve the float bits, including signed zero.
-        let raster = |r: D3D12_RASTERIZER_DESC| {
-            (
-                r.DepthBiasClamp.to_bits(),
-                r.SlopeScaledDepthBias.to_bits(),
-                D3D12_RASTERIZER_DESC {
-                    DepthBiasClamp: 0.0,
-                    SlopeScaledDepthBias: 0.0,
-                    ..r
-                },
-            )
-        };
-        let input = |e: &D3D12_INPUT_ELEMENT_DESC| D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR::null(),
-            ..*e
-        };
-        let Self {
-            blend,
-            sample_mask,
-            rasterizer,
-            depth,
-            depth_bounds,
-            inputs,
-            names,
-            strip_cut,
-            topology,
-            targets,
-            depth_format,
-            samples,
-            described: _,
-        } = self;
-        *sample_mask == other.sample_mask
-            && *topology == other.topology
-            && *targets == other.targets
-            && *depth_format == other.depth_format
-            && *samples == other.samples
-            && *strip_cut == other.strip_cut
-            && *depth_bounds == other.depth_bounds
-            && *depth == other.depth
-            && raster(*rasterizer) == raster(other.rasterizer)
-            && *blend == other.blend
-            && *names == other.names
-            && inputs.iter().map(input).eq(other.inputs.iter().map(input))
-    }
-}
-
 impl GraphicsState {
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
@@ -424,40 +346,6 @@ impl GraphicsState {
             self.targets,
             self.depth_format.0,
             self.samples
-        )
-    }
-
-    /// Only diagnostics builds use this text for draw notes and occlusion query reports.
-    /// Pipeline keys and blob names still use the full description in every build.
-    fn draw_state(&self, depth_bounds: bool) -> String {
-        if !cfg!(feature = "diagnostics") {
-            return String::new();
-        }
-        let (d, r, b) = (&self.depth, &self.rasterizer, &self.blend.RenderTarget[0]);
-        let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
-            format!(
-                "fail {} depth-fail {} pass {} func {}",
-                f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
-            )
-        };
-        let bounds = if depth_bounds { " bounds true" } else { "" };
-        format!(
-            "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
-            d.DepthEnable.as_bool(),
-            d.DepthWriteMask.0,
-            d.DepthFunc.0,
-            d.StencilEnable.as_bool(),
-            d.StencilReadMask,
-            d.StencilWriteMask,
-            face(&d.FrontFace),
-            face(&d.BackFace),
-            r.CullMode.0,
-            r.FrontCounterClockwise.as_bool(),
-            b.BlendEnable.as_bool(),
-            b.SrcBlend.0,
-            b.DestBlend.0,
-            b.BlendOp.0,
-            b.RenderTargetWriteMask
         )
     }
 
@@ -966,13 +854,10 @@ fn parse_bind_trace_us(raw: Option<&str>) -> u64 {
 }
 
 impl BindTrace {
-    fn threshold_us() -> u64 {
-        static US: OnceLock<u64> = OnceLock::new();
-        *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()))
-    }
-
     fn new(blob: String) -> Option<Box<Self>> {
-        Self::with_threshold(blob, Self::threshold_us())
+        static US: OnceLock<u64> = OnceLock::new();
+        let us = *US.get_or_init(|| parse_bind_trace_us(std::env::var("LARP_PSO_BIND_TRACE_US").ok().as_deref()));
+        Self::with_threshold(blob, us)
     }
 
     fn with_threshold(blob: String, threshold_us: u64) -> Option<Box<Self>> {
@@ -1161,45 +1046,6 @@ fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
 fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     const SUN_TILE_HASHES: [&str; 2] = ["2f03a2df10503cef", "9991e29feaa26e3e"];
     matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
-}
-
-/// Keep each one-range table's parameter index until both arrays stop growing.
-/// Eight ranges fit inline. Larger signatures can spill without leaving stale
-/// pointers in earlier parameters.
-#[derive(Default)]
-struct RootParameters {
-    params: Vec<D3D12_ROOT_PARAMETER1>,
-    ranges: smallvec::SmallVec<[(usize, D3D12_DESCRIPTOR_RANGE1); 8]>,
-}
-
-impl RootParameters {
-    fn len(&self) -> usize {
-        self.params.len()
-    }
-
-    fn push(&mut self, param: D3D12_ROOT_PARAMETER1) {
-        self.params.push(param);
-    }
-
-    fn push_table(&mut self, visibility: D3D12_SHADER_VISIBILITY, range: D3D12_DESCRIPTOR_RANGE1) {
-        self.ranges.push((self.params.len(), range));
-        self.params.push(D3D12_ROOT_PARAMETER1 {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-            ShaderVisibility: visibility,
-            ..Default::default()
-        });
-    }
-
-    /// Borrow the backing storage through root key lookup and serialization.
-    fn finish(&mut self) -> &[D3D12_ROOT_PARAMETER1] {
-        for (index, range) in &self.ranges {
-            self.params[*index].Anonymous.DescriptorTable = D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                NumDescriptorRanges: 1,
-                pDescriptorRanges: range,
-            };
-        }
-        &self.params
-    }
 }
 
 /// #2810: enumerate complete stage translations in a fixed order. Each
@@ -1442,7 +1288,10 @@ impl HostPipeline {
         let mut shared_sys_srvs: Vec<(u8, u32)> = Vec::new();
 
         // The root signature the translated shaders' bindings define.
-        let mut params = RootParameters::default();
+        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+        // The ranges table parameters point at, alive until the root
+        // signature is made.
+        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         // Where the driver keeps the static samplers (`super::samplers`).
         let mut places: Vec<u8> = Vec::new();
@@ -1540,7 +1389,7 @@ impl HostPipeline {
                         } else {
                             D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
                         };
-                        let range = D3D12_DESCRIPTOR_RANGE1 {
+                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                             RangeType: if uav {
                                 D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                             } else {
@@ -1551,9 +1400,19 @@ impl HostPipeline {
                             RegisterSpace: ROOT_CBV_SPACE,
                             Flags: range_flags,
                             OffsetInDescriptorsFromTableStart: 0,
-                        };
+                        }));
+                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                         out.push((slot, params.len() as u32));
-                        params.push_table(visibility, range);
+                        params.push(D3D12_ROOT_PARAMETER1 {
+                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                    NumDescriptorRanges: 1,
+                                    pDescriptorRanges: range,
+                                },
+                            },
+                            ShaderVisibility: visibility,
+                        });
                         continue;
                     }
                     if kind == D3D12_ROOT_PARAMETER_TYPE_SRV && both_use_sys_srv(slot) {
@@ -1632,14 +1491,15 @@ impl HostPipeline {
             let (own_tables, bundled) = t.table_srv_split();
             for &(t_reg, table_slot, entry, encoded_shape) in own_tables {
                 let range_flags = table_srv_range_flags([encoded_shape], any_stage_stores);
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: 1,
                     BaseShaderRegister: u32::from(t_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: range_flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 let shift_idx = if encoded_shape == 11 {
                     15u8.saturating_sub(t_reg)
                 } else {
@@ -1648,18 +1508,28 @@ impl HostPipeline {
                 stage
                     .promoted_table_srvs
                     .push((shift_idx, table_slot, entry, encoded_shape, params.len() as u32));
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             // The bundle: one range over the registers of its views.
             if let Some((first_reg, count)) = t.bundle_range() {
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(first_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: table_srv_range_flags(bundled.iter().map(|e| e.3), any_stage_stores),
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_bundle = Some(BundlePlan {
                     param: params.len() as u32,
                     count,
@@ -1675,20 +1545,39 @@ impl HostPipeline {
                         })
                         .collect(),
                 });
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             // The promoted sampler tables: volatile descriptors in the host sampler heap.
             for &(s_reg, table_slot, first, count) in &t.promoted_samplers {
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(s_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_samplers.push((table_slot, first, count, params.len() as u32));
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             // The promoted table UAVs (textures, typed buffers, and raw buffers).
             if t.promoted_table_uavs.len() == 1 {
@@ -1699,14 +1588,15 @@ impl HostPipeline {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
                     NumDescriptors: 1,
                     BaseShaderRegister: u32::from(u_reg),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 let shift_idx = if (encoded_shape & 0x3F) == 11 {
                     15u8.saturating_sub(t.raw_uav_shift_base).saturating_sub(u_reg)
                 } else {
@@ -1715,7 +1605,16 @@ impl HostPipeline {
                 stage
                     .promoted_table_uavs
                     .push((shift_idx, table_slot, entry, encoded_shape, params.len() as u32));
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             } else if t.promoted_table_uavs.len() >= 2 {
                 let first_u = t.promoted_table_uavs.iter().map(|e| e.0).min().unwrap_or(0);
                 let last_u = t.promoted_table_uavs.iter().map(|e| e.0).max().unwrap_or(0);
@@ -1730,14 +1629,15 @@ impl HostPipeline {
                 } else {
                     D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
                 };
-                let range = D3D12_DESCRIPTOR_RANGE1 {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
                     NumDescriptors: u32::from(count),
                     BaseShaderRegister: u32::from(first_u),
                     RegisterSpace: larp_shader::emit::PROMOTED_TABLE_SRV_SPACE,
                     Flags: flags,
                     OffsetInDescriptorsFromTableStart: 0,
-                };
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
                 stage.promoted_uav_bundle = Some(BundlePlan {
                     param: params.len() as u32,
                     count,
@@ -1754,7 +1654,16 @@ impl HostPipeline {
                         })
                         .collect(),
                 });
-                params.push_table(visibility, range);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: visibility,
+                });
             }
             places.extend(super::samplers::places(&host.device, &t.static_samplers));
             for (n, s) in t.static_samplers.iter().enumerate() {
@@ -1790,8 +1699,7 @@ impl HostPipeline {
         let has_inputs =
             compute.is_none() && mesh.is_none() && !zero_gs_rect && g.is_some_and(|g| !g.inputs.is_empty());
         let flags = root_flags(compute.is_some(), mesh.is_some(), has_pixel, has_inputs, host.mesh_shaders());
-        let params = params.finish();
-        let root_dwords = root_param_dwords(params);
+        let root_dwords = root_param_dwords(&params);
         let can_reduce = bound.iter().any(|stage| !stage.lean && stage.translated().host.has_promotions());
         if root_dwords > larp_shader::emit::ROOT_SIGNATURE_DWORDS {
             if lean != LeanStages::All && larp_shader::emit::root_budget_guard() {
@@ -1815,7 +1723,7 @@ impl HostPipeline {
             }
             return refuse("root signature still exceeds 64 DWORDs", shaders);
         }
-        let (root, root_blob) = match root_signature(&host.device, params, &samplers, flags) {
+        let (root, root_blob) = match root_signature(&host.device, &params, &samplers, flags) {
             Ok(root) => root,
             Err(e) if can_fallback => {
                 tracing::warn!(
@@ -1970,7 +1878,7 @@ impl HostPipeline {
         };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let hash = super::blobs::digest(
+            let name = super::blobs::name(
                 "mesh triangles",
                 &root_blob,
                 &[code_bytes(&code(0)), code_bytes(&code(1))],
@@ -1979,19 +1887,7 @@ impl HostPipeline {
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
-            let name = hash.to_hex()[..32].to_owned();
-            let create = || mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name);
-            // Only the immutable native state can be shared. Retain the stages,
-            // bindings and title-side identity of every pipeline below.
-            let made = if g.targets.NumRenderTargets == 0 && !quad
-                && g.rasterizer.DepthBiasClamp.is_finite() && g.rasterizer.SlopeScaledDepthBias.is_finite()
-                && BindTrace::threshold_us() == 0 && !crate::cardzones::draws_by_pipeline()
-            {
-                super::blobs::shadow_pipeline(&name, (root.as_raw() as usize, hash), create)
-            } else {
-                create()
-            };
-            let pso = match made {
+            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => return rejected("mesh", e),
             };
@@ -2172,7 +2068,34 @@ impl HostPipeline {
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
             group_base: None,
-            state: g.draw_state(depth_bounds),
+            state: {
+                let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+                let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+                    format!(
+                        "fail {} depth-fail {} pass {} func {}",
+                        f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
+                    )
+                };
+                let bounds = if depth_bounds { " bounds true" } else { "" };
+                format!(
+                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+                    d.DepthEnable.as_bool(),
+                    d.DepthWriteMask.0,
+                    d.DepthFunc.0,
+                    d.StencilEnable.as_bool(),
+                    d.StencilReadMask,
+                    d.StencilWriteMask,
+                    face(&d.FrontFace),
+                    face(&d.BackFace),
+                    r.CullMode.0,
+                    r.FrontCounterClockwise.as_bool(),
+                    b.BlendEnable.as_bool(),
+                    b.SrcBlend.0,
+                    b.DestBlend.0,
+                    b.BlendOp.0,
+                    b.RenderTargetWriteMask
+                )
+            },
         })
     }
 }
@@ -2618,7 +2541,6 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
-            shadow: false,
         })
     }
 
@@ -2823,29 +2745,6 @@ mod tests {
         assert!(!retry_lean(true, &E_OUTOFMEMORY.into()));
     }
 
-    #[test]
-    fn draw_state_text_is_only_kept_for_diagnostics() {
-        let mut g = GraphicsState::default();
-        g.depth.BackFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
-        g.depth.StencilWriteMask = 0x3f;
-        for bounds in [false, true] {
-            let state = g.draw_state(bounds);
-            if cfg!(feature = "diagnostics") {
-                let suffix = if bounds { " bounds true" } else { "" };
-                assert_eq!(
-                    state,
-                    format!(
-                        "depth true write 1 func 2{suffix}; stencil false read 0xff write 0x3f \
-                         front [fail 1 depth-fail 1 pass 1 func 8] back [fail 1 depth-fail 1 pass 3 func 8]; \
-                         cull 3 front-ccw false; blend false src 2 dst 1 op 1 mask 0xf"
-                    )
-                );
-            } else {
-                assert_eq!(state.capacity(), 0);
-            }
-        }
-    }
-
     // hodenbaer's #1498 controls for TokyoMkt's #1043 (CGBJ/VIctory).
     #[test]
     fn dual_source_blending_disables_only_unused_independent_targets() {
@@ -2972,46 +2871,6 @@ mod tests {
     }
 
     #[test]
-    fn root_tables_keep_their_ranges_across_growth() {
-        for count in [0, 1, 8, 9, 33, 65] {
-            let mut root = RootParameters::default();
-            for i in 0..count {
-                root.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_CBV,
-                    ..Default::default()
-                });
-                root.push_table(
-                    D3D12_SHADER_VISIBILITY_PIXEL,
-                    D3D12_DESCRIPTOR_RANGE1 {
-                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                        BaseShaderRegister: i * 2,
-                        NumDescriptors: 2,
-                        ..Default::default()
-                    },
-                );
-            }
-            assert_eq!(root.ranges.spilled(), count > 8);
-            assert_eq!(root_param_dwords(root.finish()), count * 3);
-            for (i, pair) in root.params.chunks_exact(2).enumerate() {
-                assert_eq!(pair[0].ParameterType, D3D12_ROOT_PARAMETER_TYPE_CBV);
-                assert_eq!(
-                    pair[1].ParameterType,
-                    D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
-                );
-                assert_eq!(pair[1].ShaderVisibility, D3D12_SHADER_VISIBILITY_PIXEL);
-                // SAFETY: the active arm is a table and root owns its range.
-                let table = unsafe { pair[1].Anonymous.DescriptorTable };
-                assert_eq!(table.NumDescriptorRanges, 1);
-                assert_eq!(
-                    table.pDescriptorRanges,
-                    std::ptr::from_ref(&root.ranges[i].1)
-                );
-                assert_eq!(root.ranges[i].1.BaseShaderRegister, i as u32 * 2);
-            }
-        }
-    }
-
-    #[test]
     fn serialize_mesh_and_shared_sys_srv_root_signature() {
         let range = D3D12_DESCRIPTOR_RANGE1 {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -3021,31 +2880,40 @@ mod tests {
             Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
             OffsetInDescriptorsFromTableStart: 0,
         };
-        let mut root = RootParameters::default();
-        root.push(D3D12_ROOT_PARAMETER1 {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Constants: D3D12_ROOT_CONSTANTS {
-                    ShaderRegister: 0,
-                    RegisterSpace: USER_DATA_SPACE,
-                    Num32BitValues: 8,
+        let params = [
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Constants: D3D12_ROOT_CONSTANTS {
+                        ShaderRegister: 0,
+                        RegisterSpace: USER_DATA_SPACE,
+                        Num32BitValues: 8,
+                    },
                 },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
-        });
-        root.push_table(D3D12_SHADER_VISIBILITY_MESH, range);
-        root.push(D3D12_ROOT_PARAMETER1 {
-            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
-            Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                    ShaderRegister: u32::from(larp_shader::emit::SLOT_SHIFTS),
-                    RegisterSpace: ROOT_CBV_SPACE,
-                    Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                        NumDescriptorRanges: 1,
+                        pDescriptorRanges: &range,
+                    },
                 },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_MESH,
             },
-            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-        });
-        let params = root.finish();
+            D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                        ShaderRegister: u32::from(larp_shader::emit::SLOT_SHIFTS),
+                        RegisterSpace: ROOT_CBV_SPACE,
+                        Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
         let mut flags = root_flags(false, true, true, false, true);
         // The test executable uses the system serializer. Older Windows 10
         // versions support mesh visibility but reject SM 6.6 heap indexing.
@@ -3063,76 +2931,6 @@ mod tests {
             assert_eq!(e.code(), windows::Win32::Foundation::E_INVALIDARG);
             flags &= !heap_flags;
         }
-        // SAFETY: root owns all the parameters and their ranges.
-        unsafe { serialize_test_root(params, flags) };
-    }
-
-    #[test]
-    fn root_tables_serialize_like_boxed_ranges() {
-        for count in [1, 8, 9, 16] {
-            let mut root = RootParameters::default();
-            let mut ranges = Vec::new();
-            let mut legacy = Vec::new();
-            for i in 0..count {
-                let (kind, flags) = match i % 3 {
-                    0 => (
-                        D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
-                    ),
-                    1 => (
-                        D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-                        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
-                    ),
-                    _ => (
-                        D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
-                        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
-                    ),
-                };
-                let range = D3D12_DESCRIPTOR_RANGE1 {
-                    RangeType: kind,
-                    NumDescriptors: 1 + i % 4,
-                    BaseShaderRegister: 4 * i,
-                    RegisterSpace: 2,
-                    Flags: flags,
-                    OffsetInDescriptorsFromTableStart: 0,
-                };
-                let visibility = if i % 2 == 0 {
-                    D3D12_SHADER_VISIBILITY_VERTEX
-                } else {
-                    D3D12_SHADER_VISIBILITY_PIXEL
-                };
-                root.push_table(visibility, range);
-                // v0.7.2 gave each range a stable address before pushing its table.
-                ranges.push(Box::new(range));
-                legacy.push(D3D12_ROOT_PARAMETER1 {
-                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                            NumDescriptorRanges: 1,
-                            pDescriptorRanges: &**ranges.last().unwrap(),
-                        },
-                    },
-                    ShaderVisibility: visibility,
-                });
-            }
-            let flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-            // SAFETY: ranges and root keep both sets of table pointers live.
-            unsafe {
-                assert_eq!(
-                    serialize_test_root(&legacy, flags),
-                    serialize_test_root(root.finish(), flags),
-                    "{count} tables"
-                );
-            }
-        }
-    }
-
-    /// # Safety
-    /// Each table in `params` must point to live ranges for the duration of the call.
-    unsafe fn serialize_test_root(
-        params: &[D3D12_ROOT_PARAMETER1],
-        flags: D3D12_ROOT_SIGNATURE_FLAGS,
-    ) -> Vec<u8> {
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -3147,15 +2945,10 @@ mod tests {
         };
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
-        // SAFETY: the caller keeps the ranges live and desc borrows params.
-        unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) }
-            .unwrap();
-        let blob = blob.unwrap();
-        // SAFETY: serialization returned a live blob.
-        let len = unsafe { blob.GetBufferSize() };
-        assert!(len > 0);
-        // SAFETY: the blob owns its reported bytes until after the copy.
-        unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), len).to_vec() }
+        // SAFETY: live stack description with valid pointers.
+        let res = unsafe { D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) };
+        assert!(res.is_ok(), "root signature serialization failed: {res:?}");
+        assert!(blob.is_some());
     }
 
     /// Builds a minimal DXBC container holding the given `(fourcc, data)` parts.
@@ -3323,97 +3116,6 @@ mod tests {
         };
         let subobject = InputLayoutSubobject { kind: 12, _pad: 0, layout };
         unsafe { g.read(12, std::ptr::from_ref(&subobject).cast()) }
-    }
-
-    #[test]
-    fn live_stream_reuses_owned_inputs_and_preserves_the_key_text() {
-        let make = |name: &str, index| {
-            let mut state = GraphicsState::default();
-            push_input(&mut state, name, index, DXGI_FORMAT_R32G32B32_FLOAT, 1, 8);
-            state
-        };
-        let first = make("POSITION", 1).share_stream();
-        let text = first.describe();
-        let another = make("POSITION", 1);
-        assert_ne!(first.inputs[0].SemanticName, another.inputs[0].SemanticName);
-        assert_eq!(text, another.describe_legacy());
-        let again = another.share_stream();
-        assert!(Arc::ptr_eq(&first, &again));
-        assert_eq!(
-            again.inputs[0].SemanticName.0,
-            again.names[0].as_ptr().cast()
-        );
-        assert!(!Arc::ptr_eq(&first, &make("NORMAL", 1).share_stream()));
-        assert!(!Arc::ptr_eq(&first, &make("POSITION", 2).share_stream()));
-        let many = || {
-            let mut state = GraphicsState::default();
-            for i in 0..33 {
-                push_input(
-                    &mut state,
-                    "POSITION",
-                    i,
-                    DXGI_FORMAT_R32G32B32_FLOAT,
-                    0,
-                    i * 12,
-                );
-            }
-            state.share_stream()
-        };
-        assert!(!Arc::ptr_eq(&many(), &many()));
-        let long = "X".repeat(65);
-        let large = make(&long, 0).share_stream();
-        assert!(!Arc::ptr_eq(&large, &make(&long, 0).share_stream()));
-    }
-
-    #[test]
-    fn live_stream_checks_every_state_field_before_sharing() {
-        let original = GraphicsState::default().share_stream();
-        let check = |change: fn(&mut GraphicsState)| {
-            let mut state = GraphicsState::default();
-            change(&mut state);
-            assert!(!state.same_state(&original));
-            let text = state.describe_legacy();
-            let shared = state.share_stream();
-            assert!(!Arc::ptr_eq(&shared, &original));
-            assert_eq!(shared.describe(), text);
-        };
-        check(|s| s.sample_mask = 0);
-        check(|s| s.blend.RenderTarget[7].RenderTargetWriteMask = 0);
-        check(|s| s.rasterizer.DepthBiasClamp = -0.0);
-        check(|s| s.rasterizer.SlopeScaledDepthBias = -0.0);
-        check(|s| s.rasterizer.DepthBias = 1);
-        check(|s| s.depth.DepthEnable = false.into());
-        check(|s| s.depth_bounds = true);
-        check(|s| s.strip_cut = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_0xFFFF);
-        check(|s| s.topology = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
-        check(|s| s.targets.RTFormats[7] = DXGI_FORMAT_R8G8B8A8_UNORM);
-        check(|s| s.depth_format = DXGI_FORMAT_D32_FLOAT);
-        check(|s| s.samples.Quality = 1);
-    }
-
-    #[test]
-    fn live_stream_evicts_old_states_without_invalidating_held_ones() {
-        let state = |mask| {
-            GraphicsState {
-                sample_mask: mask,
-                ..Default::default()
-            }
-            .share_stream()
-        };
-        let held = state(0);
-        let old = Arc::downgrade(&state(1));
-        for mask in 2..RECENT_STATES as u32 {
-            state(mask);
-        }
-        assert!(Arc::ptr_eq(&held, &state(0)));
-        state(RECENT_STATES as u32);
-        assert!(old.upgrade().is_none());
-        assert!(Arc::ptr_eq(&held, &state(0)));
-        for mask in 1..=RECENT_STATES as u32 {
-            state(mask);
-        }
-        assert!(!Arc::ptr_eq(&held, &state(0)));
-        assert_eq!(held.describe(), state(0).describe());
     }
 
     #[test]

@@ -110,7 +110,6 @@ mod residency;
 pub mod resource;
 pub mod root;
 pub mod rootsize;
-mod cardroom;
 mod renderopt;
 mod rt;
 mod sampler;

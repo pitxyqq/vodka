@@ -243,13 +243,6 @@ impl Wheel {
         if delta != 0 && self.rest != 0 && (delta < 0) != (self.rest < 0) {
             self.rest = 0;
         }
-        // Reversing also drops the presses of the direction just left.
-        if delta != 0 {
-            let dir = if delta > 0 { WHEEL_UP } else { WHEEL_DOWN };
-            if self.queue.front().is_some_and(|&queued| queued != dir) {
-                self.queue.clear();
-            }
-        }
         self.rest = self.rest.saturating_add(delta);
         let key = if self.rest > 0 { WHEEL_UP } else { WHEEL_DOWN };
         let n = (self.rest / WHEEL_DELTA).unsigned_abs() as usize;

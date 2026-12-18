@@ -312,16 +312,12 @@ fn describe_calls(calls: &[DriverCall], omitted: usize) -> String {
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
-    digest(kind, root, code, state).to_hex()[..32].to_owned()
-}
-
-pub(super) fn digest(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> blake3::Hash {
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
-    h.finalize()
+    h.finalize().to_hex()[..32].to_owned()
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex
@@ -424,7 +420,7 @@ impl DiskIndex {
         };
         std::thread::scope(|scope| {
             for _ in 1..buckets.len().min(8) {
-                let _ = std::thread::Builder::new().spawn_scoped(scope, scan_buckets);
+                let _ = std::thread::Builder::new().spawn_scoped(scope, &scan_buckets);
             }
             scan_buckets();
         });
@@ -498,14 +494,15 @@ pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, 
     (made, passed)
 }
 
-/// Whether a graphics pipeline was skipped for blob-only warming.
+/// Whether [`pipeline`] passed over the creation it was last asked for on
+/// this thread ([`unless_on_disk`]): not a failure, and not to be tried
+/// another way.
 pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Compute always goes through the driver, including offline preparation.
-/// Mixed driver generations can coexist, so one good blob cannot vouch for
-/// another. The manifest only covers unrequested graphics and mesh PSOs.
+/// Record the name once for the manifest and check the cache when warming.
+/// A compute pipeline always needs its host object and never uses the manifest.
 fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
     if kind == "compute" {
         return false;
@@ -516,21 +513,6 @@ fn pass_over_if_on_disk(kind: &str, name: &str) -> bool {
         return true;
     }
     false
-}
-
-/// A positive index hit already satisfies the warm check. On a miss
-/// keep the normal queue-first lookup, including its second index check:
-/// a writer can publish the blob and remove it from the queue in between.
-pub(super) fn manifest_on_disk(id: &[u8; 16]) -> bool {
-    manifest_lookup(DISK_INDEX.get(), id, on_disk)
-}
-
-fn manifest_lookup(
-    index: Option<&DiskIndex>,
-    id: &[u8; 16],
-    probe: impl FnOnce(&str) -> bool,
-) -> bool {
-    index.is_some_and(|index| index.contains(id)) || probe(&super::manifest::to_hex(id))
 }
 
 /// Whether the entry named `name` is queued for the writer or on disk at
@@ -544,34 +526,6 @@ pub(crate) fn on_disk(name: &str) -> bool {
         return disk_index(dir).contains(&key);
     }
     std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-}
-
-/// A pending write already owns a shared payload. A validated file keeps
-/// its original allocation alive through the synchronous driver call.
-enum Blob {
-    Queued(Arc<[u8]>),
-    File(Vec<u8>),
-}
-
-impl Blob {
-    fn from_file(bytes: Vec<u8>) -> Option<Self> {
-        validated_payload(&bytes)?;
-        Some(Self::File(bytes))
-    }
-
-    fn payload(&self) -> &[u8] {
-        match self {
-            Self::Queued(bytes) => bytes,
-            Self::File(bytes) => &bytes[HEADER..],
-        }
-    }
-
-    fn source(&self) -> BlobSource {
-        match self {
-            Self::Queued(_) => BlobSource::Queued,
-            Self::File(_) => BlobSource::Disk,
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -592,7 +546,7 @@ impl BlobSource {
 /// What [`read`] found for a pipeline.
 enum Found {
     /// The host's blob.
-    Blob(Blob),
+    Blob(Arc<[u8]>, BlobSource),
     /// No entry.
     Absent,
     /// An entry that is short, of another tag or whose hash does not match.
@@ -602,19 +556,17 @@ enum Found {
 /// The entry named `name`: still in the writer's queue, or on disk.
 fn read(name: &str) -> Found {
     if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
-        return Found::Blob(Blob::Queued(blob.clone()));
+        return Found::Blob(blob.clone(), BlobSource::Queued);
     }
     let Some(dir) = entries() else { return Found::Absent };
-    // The index is only a snapshot for speculative warming. Do not turn
-    // a negative lookup into a cache miss here. Another process may have
-    // published the file, or a previous read may have invalidated the key.
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = larp_pipeline::read_marking_use(&path_of(dir, name));
+    let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
-        Ok(bytes) => Blob::from_file(bytes).map_or(Found::Damaged, Found::Blob),
+        Ok(bytes) => validated_payload(&bytes)
+            .map_or(Found::Damaged, |payload| Found::Blob(Arc::from(payload), BlobSource::Disk)),
     };
     COUNTS.read.add(began.elapsed());
     found
@@ -657,11 +609,6 @@ impl Timed {
 
     fn n(&self) -> u64 {
         self.0[0].load(Relaxed)
-    }
-
-    // Elapsed time summed across workers, not time on the startup critical path.
-    fn worker_us(&self) -> u64 {
-        self.0[1].load(Relaxed)
     }
 
     /// "<n> in <total> ms, longest <longest> ms".
@@ -741,9 +688,6 @@ impl Counts {
             shader_misses: shader.1,
             shader_store_failures: shader.2,
             loaded_with_blob,
-            blob_read_worker_us: self.read.worker_us(),
-            cached_create_worker_us: self.with_blob.iter().map(Timed::worker_us).sum(),
-            uncached_create_worker_us: self.without.iter().map(Timed::worker_us).sum(),
             made_without,
             no_entry: self.absent.load(Relaxed),
             damaged: self.damaged.load(Relaxed),
@@ -789,76 +733,6 @@ impl Attempt<'_> {
     }
 }
 
-// The root is interned per device and kept alive by ROOT_CACHE. Keep the
-// full descriptor digest here, independently of the shorter filename.
-type ShadowKey = (usize, blake3::Hash);
-type ShadowSlot<T> = Arc<Mutex<Option<T>>>;
-
-#[derive(Default)]
-struct Shadows<T>(Mutex<HashMap<ShadowKey, ShadowSlot<T>>>);
-
-impl<T: Clone> Shadows<T> {
-    fn get<E>(
-        &self,
-        key: ShadowKey,
-        active: impl FnOnce() -> bool,
-        create: impl FnOnce() -> Result<T, E>,
-    ) -> Result<(T, bool), E> {
-        let slot = {
-            let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            // Recheck under the lock so no insertion can outlive finish_shadows.
-            if !active() {
-                drop(slots);
-                return create().map(|pso| (pso, false));
-            }
-            slots.entry(key).or_default().clone()
-        };
-        // Only peers with the same root and descriptor wait on a driver call.
-        let mut held = slot.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pso) = held.as_ref() {
-            return Ok((pso.clone(), true));
-        }
-        let pso = create()?;
-        *held = Some(pso.clone());
-        Ok((pso, false))
-    }
-
-    fn clear(&self) {
-        let old = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
-        drop(old);
-    }
-}
-
-static SHADOWS: OnceLock<Shadows<ID3D12PipelineState>> = OnceLock::new();
-pub(super) static SHADOW_REUSED: AtomicU64 = AtomicU64::new(0);
-
-pub(super) fn finish_shadows() {
-    if let Some(shadows) = SHADOWS.get() {
-        shadows.clear();
-    }
-}
-
-pub(super) fn shadow_pipeline(
-    name: &str,
-    key: ShadowKey,
-    create: impl FnOnce() -> windows::core::Result<ID3D12PipelineState>,
-) -> windows::core::Result<ID3D12PipelineState> {
-    if !super::make::startup_active() || !WAITS_FOR_ROOM.get() || WARMING.get().0
-        || crate::pix::capturing() || crate::host::names_on()
-    {
-        return create();
-    }
-    let (pso, reused) = SHADOWS.get_or_init(|| Shadows(Mutex::new(HashMap::new())))
-        .get(key, super::make::startup_active, create)?;
-    if reused {
-        // A hit bypasses pass_over_if_on_disk. Record the same name for this
-        // logical pipeline's manifest entry. Warming never enters this path.
-        LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-        SHADOW_REUSED.fetch_add(1, Relaxed);
-    }
-    Ok(pso)
-}
-
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by a fresh attempt,
 /// its blob then queued for the writer. Returned once made; queuing waits
@@ -875,13 +749,11 @@ pub(super) fn pipeline(
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
     let (found, replace) = match read(name) {
-        Found::Blob(blob) => {
-            let source = blob.source();
-            let blob = blob.payload();
+        Found::Blob(blob, source) => {
             let created = Instant::now();
             let made = {
                 let _call = call("load", name);
-                create(Attempt { name, cached: Some(blob) })
+                create(Attempt { name, cached: Some(&blob) })
             };
             match made {
                 Ok(pso) => {
@@ -952,13 +824,9 @@ pub(super) fn pipeline(
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
     let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
-        // SAFETY: a live ID3DBlob. An empty blob need not have a data pointer.
-        let (ptr, len) = unsafe { (blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-        if len == 0 || ptr.is_null() {
-            return Arc::default();
-        }
-        // SAFETY: nonempty storage owned by the blob, copied before its release.
-        Arc::<[u8]>::from(unsafe { std::slice::from_raw_parts(ptr, len) })
+        // SAFETY: the blob's own bytes, alive until it is released.
+        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        Arc::<[u8]>::from(bytes)
     });
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
@@ -1105,7 +973,7 @@ static CREATED_DIRS: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn writer_count(logical: usize) -> usize {
-    (logical / 4).clamp(2, 6)
+    (logical / 4).clamp(2, 4)
 }
 
 fn shard(name: &str, count: usize) -> usize {
@@ -1178,7 +1046,6 @@ fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
     });
     drop(queued);
     if !sent {
-        COUNTS.write_failed.fetch_add(1, Relaxed);
         forget(name, &blob);
     }
 }
@@ -1346,9 +1213,6 @@ struct CacheSummary {
     shader_misses: u64,
     shader_store_failures: u64,
     loaded_with_blob: u64,
-    blob_read_worker_us: u64,
-    cached_create_worker_us: u64,
-    uncached_create_worker_us: u64,
     made_without: u64,
     no_entry: u64,
     damaged: u64,
@@ -1378,9 +1242,6 @@ pub(super) fn report_cache_reuse(checkpoint: &'static str) {
         shader_misses = summary.shader_misses,
         shader_store_failures = summary.shader_store_failures,
         loaded_with_blob = summary.loaded_with_blob,
-        blob_read_worker_us = summary.blob_read_worker_us,
-        cached_create_worker_us = summary.cached_create_worker_us,
-        uncached_create_worker_us = summary.uncached_create_worker_us,
         made_without = summary.made_without,
         no_entry = summary.no_entry,
         damaged = summary.damaged,
@@ -1410,34 +1271,18 @@ fn request_save() {
     send(Job::Created);
 }
 
-fn end_with(timeout: Duration) {
+/// At the end (`end_title`): waits up to 2 s for the
+/// writer's queue to be written, then says the counts.
+pub(crate) fn end() {
     let (lock, done) = &FLUSH;
     let held = lock.lock().unwrap_or_else(|e| e.into_inner());
     drop(
-        done.wait_timeout_while(held, timeout, |_| {
+        done.wait_timeout_while(held, Duration::from_secs(2), |_| {
             COUNTS.queue.load(Acquire) > 0
         })
         .unwrap_or_else(|e| e.into_inner()),
     );
     say("the end");
-}
-
-/// At the end (`end_title`): waits up to 2 s for the
-/// writer's queue to be written, then says the counts.
-pub(crate) fn end() {
-    end_with(Duration::from_secs(2));
-}
-
-/// Preparation runs in its own process. Report missing publications as
-/// cache failures even when the driver produced a usable in-memory PSO.
-/// A driver that hands out no blob (`blob_failed`) is in the counts' line,
-/// but is no reason to tell the player to check the disk.
-pub(crate) fn flush_all() -> u64 {
-    end_with(Duration::from_secs(30));
-    report_cache_reuse("preparation");
-    COUNTS.queue.load(Acquire)
-        + COUNTS.no_room.load(Relaxed)
-        + COUNTS.write_failed.load(Relaxed)
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the
@@ -1463,7 +1308,6 @@ fn say(at: &str) {
     tracing::debug!(
         at,
         loaded_with_blob = loaded,
-        shadow_reused = SHADOW_REUSED.load(Relaxed),
         made_without = made,
         no_entry = COUNTS.absent.load(Relaxed),
         damaged = COUNTS.damaged.load(Relaxed),
@@ -1525,7 +1369,7 @@ mod tests {
         });
         QUEUED.lock().unwrap().as_mut().unwrap().remove(name);
         let refused = REFUSED.lock().unwrap().remove(&code.0);
-        assert!(matches!(source, Found::Blob(Blob::Queued(_))));
+        assert!(matches!(source, Found::Blob(_, BlobSource::Queued)));
         assert!(result.is_err());
         assert_eq!(refused, Some(1));
         assert_eq!(attempts.into_inner(), [Some(vec![7]), None]);
@@ -1535,11 +1379,6 @@ mod tests {
     #[test]
     fn cache_summary_reads_cumulative_counters_without_resetting() {
         let counts = Counts::new();
-        counts.read.add(Duration::from_micros(450));
-        counts.with_blob[0].add(Duration::from_micros(150));
-        counts.with_blob[1].add(Duration::from_micros(20));
-        counts.with_blob[2].add(Duration::from_micros(900));
-        counts.without[1].add(Duration::from_micros(8000));
         counts.absent.store(2, Relaxed);
         counts.damaged.store(1, Relaxed);
         counts.written.store(3, Relaxed);
@@ -1559,9 +1398,6 @@ mod tests {
                 shader_misses: 3,
                 shader_store_failures: 1,
                 loaded_with_blob: 3806,
-                blob_read_worker_us: 450,
-                cached_create_worker_us: 1070,
-                uncached_create_worker_us: 8000,
                 made_without: 4,
                 no_entry: 2,
                 damaged: 1,
@@ -1575,13 +1411,11 @@ mod tests {
         );
         assert_eq!(refused.lock().unwrap().len(), 2);
 
-        counts.with_blob[0].add(Duration::from_micros(100));
         counts.written.store(4, Relaxed);
         counts.queue.store(0, Relaxed);
         *refused.lock().unwrap().entry(0x887A_0020_u32 as i32).or_default() += 1;
         let after_second_batch = counts.cache_summary((1850, 5, 2), 6035, 6, &refused);
         assert_eq!(after_second_batch.loaded_with_blob, 6035);
-        assert_eq!(after_second_batch.cached_create_worker_us, 1170);
         assert_eq!(after_second_batch.made_without, 6);
         assert_eq!(after_second_batch.shader_hits, 1850);
         assert_eq!(after_second_batch.shader_misses, 5);
@@ -1603,68 +1437,6 @@ mod tests {
     }
 
     #[test]
-    fn shadow_creation_only_shares_successes_with_the_same_root_and_descriptor() {
-        let slots = Shadows::<u32>::default();
-        let key = (1, digest("mesh triangles", b"root", &[b"ms", b"ps"], "depth"));
-        assert_eq!(name("mesh triangles", b"root", &[b"ms", b"ps"], "depth"), &key.1.to_hex()[..32]);
-        let get = |key, result| slots.get(key, || true, || result);
-        assert_eq!(get(key, Err("refused")), Err("refused"));
-        assert_eq!(get(key, Ok(7)), Ok((7, false)));
-        assert_eq!(get(key, Err("should not run")), Ok((7, true)));
-        assert_eq!(get((2, key.1), Ok(8)), Ok((8, false)));
-        for (i, different) in [
-            digest("mesh triangles", b"root", &[b"m", b"sps"], "depth"),
-            digest("mesh triangles", b"root", &[b"ms", b"ps"], "other"),
-            digest("mesh triangles", b"other", &[b"ms", b"ps"], "depth"),
-            digest("graphics", b"root", &[b"ms", b"ps"], "depth"),
-        ].into_iter().enumerate() {
-            let value = 9 + i as u32;
-            assert_eq!(get((1, different), Ok(value)), Ok((value, false)));
-        }
-        assert_eq!(slots.get(key, || false, || Ok::<_, ()>(3)), Ok((3, false)));
-        slots.clear();
-        assert_eq!(get(key, Ok(4)), Ok((4, false)));
-    }
-
-    #[test]
-    fn shadow_peers_share_one_call_and_shutdown_releases_the_temporary_references() {
-        let slots = Shadows::<Arc<u8>>::default();
-        let key = (1, blake3::hash(b"same shadow"));
-        let gate = std::sync::Barrier::new(8);
-        let made = AtomicU64::new(0);
-        let handles = std::thread::scope(|s| {
-            let peers: Vec<_> = (0..8).map(|_| s.spawn(|| {
-                gate.wait();
-                slots.get(key, || true, || {
-                    made.fetch_add(1, Relaxed);
-                    Ok::<_, ()>(Arc::new(1))
-                }).unwrap()
-            })).collect();
-            peers.into_iter().map(|p| p.join().unwrap()).collect::<Vec<_>>()
-        });
-        assert_eq!(made.load(Relaxed), 1);
-        assert_eq!(handles.iter().filter(|(_, shared)| *shared).count(), 7);
-        slots.clear();
-        assert_eq!(Arc::strong_count(&handles[0].0), 8);
-        assert!(handles.iter().all(|(p, _)| Arc::ptr_eq(&handles[0].0, p)));
-    }
-
-    #[test]
-    fn ending_startup_during_a_shadow_creation_cannot_repopulate_the_cache() {
-        let slots = Shadows::<u8>::default();
-        let key = (1, blake3::hash(b"late"));
-        let result = slots.get(key, || true, || {
-            // Neither the map lock nor the queue lock is held inside creation.
-            slots.clear();
-            Ok::<_, ()>(1)
-        });
-        assert_eq!(result, Ok((1, false)));
-        assert!(slots.0.lock().unwrap().is_empty());
-        assert_eq!(slots.get(key, || false, || Ok::<_, ()>(2)), Ok((2, false)));
-        assert!(slots.0.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn only_graphics_and_mesh_record_warm_manifest_names() {
         let _ = take_last_name();
         for kind in ["graphics", "mesh", "compute"] {
@@ -1672,62 +1444,6 @@ mod tests {
             assert!(!skipped && !passed);
             assert_eq!(take_last_name().as_deref(), (kind != "compute").then_some("name"));
         }
-    }
-
-    #[test]
-    fn loaded_blob_borrows_the_validated_payload_without_copying() {
-        let payload = b"driver payload";
-        let mut bytes = header(payload).to_vec();
-        bytes.extend_from_slice(payload);
-        let address = bytes[HEADER..].as_ptr();
-        let file = Blob::from_file(bytes).unwrap();
-        assert_eq!(file.payload(), payload);
-        assert_eq!(file.payload().as_ptr(), address);
-
-        let shared: Arc<[u8]> = Arc::from(payload.as_slice());
-        let queued = Blob::Queued(shared.clone());
-        assert_eq!(queued.payload().as_ptr(), shared.as_ptr());
-        drop(shared);
-        assert_eq!(queued.payload(), payload);
-    }
-
-    #[test]
-    fn loaded_blob_rejects_invalid_files_before_exposing_payloads() {
-        let mut bytes = header(b"x").to_vec();
-        bytes.push(b'x');
-        for offset in [0, 8, 16, HEADER] {
-            let mut damaged = bytes.clone();
-            damaged[offset] ^= 1;
-            assert!(Blob::from_file(damaged).is_none());
-        }
-        for end in 0..=HEADER {
-            assert!(Blob::from_file(bytes[..end].to_vec()).is_none());
-        }
-    }
-
-    #[test]
-    fn manifest_hits_skip_the_queue_and_misses_still_probe_by_name() {
-        let name = "0123456789abcdeffedcba9876543210";
-        let id = parse_hex(name).unwrap();
-        let index = DiskIndex(std::array::from_fn(|_| RwLock::new(HashSet::new())));
-        let queued = |key: &str| key == name;
-        assert!(!manifest_lookup(None, &id, |_| false));
-        assert!(manifest_lookup(None, &id, queued));
-        assert!(manifest_lookup(Some(&index), &id, queued));
-        assert!(!manifest_lookup(Some(&index), &id, |_| false));
-
-        index.insert(id);
-        assert!(manifest_lookup(Some(&index), &id, |_| panic!("index hit")));
-        index.remove(&id);
-        assert!(!manifest_lookup(Some(&index), &id, |_| false));
-    }
-
-    #[test]
-    fn even_while_warming_compute_requires_driver_validation() {
-        let _ = take_last_name();
-        let (skipped, passed) = unless_on_disk(true, || pass_over_if_on_disk("compute", "name"));
-        assert!(!skipped && !passed && !passed_over());
-        assert!(take_last_name().is_none());
     }
 
     #[test]
@@ -1779,30 +1495,14 @@ mod tests {
         let dir = entries().expect("pipeline cache has an entries directory");
         assert!(dir.starts_with(&root));
 
-        // A missing directory at the first scan must not hide later
-        // external writes or prevent damaged files being detected.
-        let index = disk_index(dir);
-        let external = "00000000000000000000000000000abc";
-        assert!(!index.contains(&parse_hex(external).unwrap()));
-        let path = path_of(dir, external);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        let mut data = header(b"later").to_vec();
-        data.extend_from_slice(b"later");
-        std::fs::write(&path, &data)?;
-        assert!(matches!(read(external), Found::Blob(blob) if blob.payload() == b"later"));
-        data[HEADER] ^= 1;
-        std::fs::write(&path, &data)?;
-        assert!(matches!(read(external), Found::Damaged));
-        std::fs::remove_file(path)?;
-        assert!(matches!(read(external), Found::Absent));
-
         let keys: Vec<_> = (0..32).map(|i| format!("{i:032x}")).collect();
         for name in &keys {
             queue(name, Arc::from(name.as_bytes()), false);
         }
         let last = &keys[0];
         queue(last, Arc::from(b"replacement".as_slice()), true);
-        assert_eq!(flush_all(), 0);
+        end();
+
         assert_eq!(COUNTS.queue.load(Acquire), 0);
         for name in &keys {
             let path = path_of(dir, name);
@@ -1814,11 +1514,7 @@ mod tests {
             };
             assert_eq!(validated_payload(&bytes), Some(expected));
             assert!(on_disk(name));
-            assert!(manifest_on_disk(&parse_hex(name).unwrap()));
             assert!(valid_payload(name));
-            let (skip, passed) = unless_on_disk(true, || pass_over_if_on_disk("compute", name));
-            assert!(!skip && !passed);
-            assert!(matches!(read(name), Found::Blob(blob) if blob.payload() == expected));
             if name == last {
                 // A stale index entry or a file with the right length is not enough.
                 let mut damaged = bytes;
@@ -1830,13 +1526,6 @@ mod tests {
             assert!(!valid_payload(name));
         }
         std::fs::remove_dir(dir.join("00"))?;
-        // A successful compile cannot hide a failed asynchronous publication.
-        let blocked = dir.join("ff");
-        std::fs::write(&blocked, b"not a directory")?;
-        queue("ff000000000000000000000000000000", Arc::from(b"blob".as_slice()), false);
-        assert_eq!(flush_all(), 1);
-        assert_eq!(COUNTS.queue.load(Acquire), 0);
-        std::fs::remove_file(blocked)?;
         std::fs::remove_dir(dir)?;
         std::fs::remove_dir(root)
     }

@@ -1,6 +1,6 @@
-VODKA tuned for 8 GB graphics cards: lower VRAM use, with nearby detail kept first. Based on upstream v0.7.7.
+Upstream VODKA v0.7.7 with two small fixes for long sessions on 8 GB cards. Everything else in the game is upstream's.
 
-> **This version is new.** It passes the automated tests, but at release it had not been played yet, and its effect on speed in the game had not been measured. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and go back to [v0.7.6-slim.8](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.6-slim.8).
+> **This is a test build.** It passes the automated tests but has not been played yet. Earlier vodka-slim versions changed much more. This one starts over from upstream, because upstream v0.7.7 ran steadier on the test PC. If something goes wrong, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and use **Try main VODKA** in the launcher.
 
 ## Download
 
@@ -11,16 +11,11 @@ On first start, choose your game folder and install the recommended files under 
 
 ## What's new
 
-**Everything in upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7), together with this fork's changes for 8 GB cards.**
+- **Near textures come back sooner:** after VRAM runs short on an 8 GB card, near textures could stay blurred for minutes once the memory was free again. They now recover in about half the time. Offered to upstream as [#3040](https://github.com/skuza-oss/vodka/pull/3040).
+- **No running out of descriptor slots in long sessions:** v0.7.7 could use them up in busy scenes, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). This is upstream's open fix [#3999](https://github.com/skuza-oss/vodka/pull/3999), included early.
+- **Removed:** the earlier versions' own memory changes. That includes the card-room check (`LARP_CARD_ROOM`), the streaming budget steps and the tighter margins. Upstream v0.7.7 covers the same ground.
 
-- **Less VRAM:** freed space for buffer copies is reused, ray tracing data is compacted, and unused memory goes back after half a second once the card is over its budget. On an RTX 3070 8 GB, upstream measured 917 MB less in use, 6 to 13% more FPS and far fewer hitches while driving fast, compared with v0.7.6. Those are upstream's numbers for upstream's build. This one has not been measured.
-- **The real card limit stays:** Windows can report more free video memory than there is. vodka-slim still checks what is really on the card and lowers its limit to match (cards under 10 GB, new in the v0.7.6-slim.10 test build).
-- **Where both had a fix for the same thing, only one was kept,** so they don't work against each other. The README lists which.
-- **Launcher:** settings profiles you can save, share and switch, and a retry when a download is cut off. **Try main VODKA** still works.
-
-**The first start takes longer:** shaders are translated again once. Don't delete the shader cache.
-
-**Tip:** other programs use the same memory. Wallpaper Engine alone held about 415 MB on the test PC, so pause or close it while you play.
+**If you set environment variables for earlier vodka-slim versions,** you can remove them. `LARP_LIGHTING_SPLIT=0` and `LARP_P11_SPLIT=0` are already the default.
 
 ## Check the download
 

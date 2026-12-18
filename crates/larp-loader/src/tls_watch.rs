@@ -175,7 +175,18 @@ fn bump(state: usize, word: usize) -> usize {
 
 /// The title's thread-local block on this thread, if it has one.
 fn title_block() -> Option<usize> {
-    crate::tls::title_tls_block()
+    let index = crate::tls::title_tls_index()?;
+    let array: usize;
+    // SAFETY: the thread's TLS array pointer (TEB+0x58), a plain load.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
+    if array == 0 {
+        return None;
+    }
+    // SAFETY: the array has a slot for every TLS index of the process.
+    let block = unsafe { ((array + index as usize * 8) as *const usize).read() };
+    (block != 0).then_some(block)
 }
 
 /// Reads the calling thread's debug registers; `None` if that fails.

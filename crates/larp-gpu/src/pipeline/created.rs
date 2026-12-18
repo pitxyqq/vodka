@@ -64,15 +64,6 @@ const QUADS_FILE: &str = "quad-pipelines.txt";
 /// the next launch preloads them into RAM during startup (`make::listed`).
 const DRAWN_FILE: &str = "drawn-pipelines.txt";
 
-/// The newest drawn keys the history keeps: 4,096 distinct keys, by each key's
-/// last line. Each kept key is preloaded at every start and each host pipeline
-/// holds its driver code in RAM, so an unbounded history costs memory at every
-/// launch and a longer read every start. A key drawn again in a later run is
-/// appended again, so its last draw is expressible; the history is shortened
-/// only after a complete read (issue #1090).
-const DRAWN_MOST: usize = 4_096;
-const _: () = assert!(DRAWN_MOST > 0);
-
 /// The stages a record names, by their number in it.
 const STAGES: [&str; 8] = ["vertex", "pixel", "domain", "hull", "geometry", "compute", "amplification", "mesh"];
 
@@ -99,7 +90,6 @@ impl Record {
         else {
             return;
         };
-        self.shaders.reserve(1 + size_of::<u64>());
         self.shaders.push(stage as u8);
         self.shaders.extend_from_slice(&hash.to_le_bytes());
         self.count += 1;
@@ -111,6 +101,7 @@ impl Record {
     /// `at` points at a whole subobject of type `kind`, `size` bytes long.
     pub(crate) unsafe fn subobject(&mut self, kind: u32, at: *const u8, size: usize) {
         let Some(state) = &mut self.state else { return };
+        let mut data = Vec::new();
         if kind == INPUT_LAYOUT {
             // SAFETY: an input layout's description lies at +8; its
             // elements and their names are the title's, alive for the call.
@@ -119,21 +110,12 @@ impl Record {
                 if layout.pInputElementDescs.is_null() {
                     return;
                 }
-                let elements = std::slice::from_raw_parts(
-                    layout.pInputElementDescs,
-                    layout.NumElements as usize,
-                );
-                // Reserve the header and count, then a name length and six fields per element.
-                // Fill in the payload length after writing the variable-length names once.
-                state.reserve((3 + 7 * elements.len()) * size_of::<u32>());
-                state.extend_from_slice(&kind.to_le_bytes());
-                let length_at = state.len();
-                state.extend_from_slice(&0u32.to_le_bytes());
-                state.extend_from_slice(&layout.NumElements.to_le_bytes());
+                let elements = std::slice::from_raw_parts(layout.pInputElementDescs, layout.NumElements as usize);
+                data.extend_from_slice(&layout.NumElements.to_le_bytes());
                 for e in elements {
                     let name = CStr::from_ptr(e.SemanticName.0.cast()).to_bytes();
-                    state.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                    state.extend_from_slice(name);
+                    data.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    data.extend_from_slice(name);
                     for field in [
                         e.SemanticIndex,
                         e.Format.0 as u32,
@@ -142,29 +124,24 @@ impl Record {
                         e.InputSlotClass.0 as u32,
                         e.InstanceDataStepRate,
                     ] {
-                        state.extend_from_slice(&field.to_le_bytes());
+                        data.extend_from_slice(&field.to_le_bytes());
                     }
                 }
-                let len = (state.len() - length_at - 4) as u32;
-                state[length_at..length_at + 4].copy_from_slice(&len.to_le_bytes());
             }
         } else {
             // SAFETY: the caller's subobject; its data begins at +4.
-            let data = unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) };
-            state.reserve(8 + data.len());
-            state.extend_from_slice(&kind.to_le_bytes());
-            state.extend_from_slice(&(data.len() as u32).to_le_bytes());
-            state.extend_from_slice(data);
+            data.extend_from_slice(unsafe { std::slice::from_raw_parts(at.add(4), size.saturating_sub(4)) });
         }
+        state.extend_from_slice(&kind.to_le_bytes());
+        state.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        state.extend_from_slice(&data);
     }
 
     fn body(&self) -> Vec<u8> {
-        let state = self.state.as_deref().unwrap_or_default();
-        let mut body = Vec::with_capacity(2 + self.shaders.len() + state.len());
-        body.push(self.count);
+        let mut body = vec![self.count];
         body.extend_from_slice(&self.shaders);
         body.push(u8::from(self.state.is_some()));
-        body.extend_from_slice(state);
+        body.extend_from_slice(self.state.as_deref().unwrap_or_default());
         body
     }
 }
@@ -174,8 +151,6 @@ impl Record {
 /// by hash); and the pipelines a draw asked a quad mask variant of.
 #[derive(Default)]
 struct Noted {
-    /// Shared after the first successful scan. Only the saver takes the disk lock.
-    indexed: Option<Arc<HashSet<String>>>,
     keys: HashSet<String>,
     fresh: Vec<(String, Vec<u8>)>,
     shaders: HashSet<String>,
@@ -199,28 +174,13 @@ pub(crate) fn note(key: &str, record: &Record, shaders: &[Arc<Shader>]) {
     }
     let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
     let noted = noted.get_or_insert_with(Noted::default);
-    noted.record(key, record, shaders);
-}
-
-impl Noted {
-    fn record(&mut self, key: &str, record: &Record, shaders: &[Arc<Shader>]) {
-        if !self.keys.insert(key.to_owned()) {
-            return;
-        }
-        if !self.indexed.as_ref().is_some_and(|keys| keys.contains(key)) {
-            self.fresh.push((key.to_owned(), record.body()));
-        }
-        // Even a known pipeline can be missing a container in the separate shader file.
+    if noted.keys.insert(key.to_owned()) {
+        noted.fresh.push((key.to_owned(), record.body()));
         for s in shaders {
-            if self.shaders.insert(s.hash.clone()) {
-                self.fresh_shaders.push(Arc::clone(s));
+            if noted.shaders.insert(s.hash.clone()) {
+                noted.fresh_shaders.push(Arc::clone(s));
             }
         }
-    }
-
-    fn take_records(&mut self, indexed: &Arc<HashSet<String>>) -> Vec<(String, Vec<u8>)> {
-        self.indexed.get_or_insert_with(|| Arc::clone(indexed));
-        std::mem::take(&mut self.fresh)
     }
 }
 
@@ -267,10 +227,7 @@ pub(crate) fn waiting() -> bool {
 /// records, the hashes of the stored containers, each file's length up to
 /// its last whole record, and the pipelines with a quad mask variant.
 struct Disk {
-    // Noted::keys already deduplicates this run's additions, including during
-    // a save. Keep the initial index immutable and count successful appends.
-    initial_keys: Arc<HashSet<String>>,
-    added: usize,
+    keys: HashSet<String>,
     whole: u64,
     shaders: HashSet<String>,
     shaders_whole: u64,
@@ -364,8 +321,7 @@ fn load_disk(dir: &Path) -> io::Result<Disk> {
         Some(blake3::hash(body).to_hex()[..16].to_owned())
     })?;
     Ok(Disk {
-        initial_keys: Arc::new(keys),
-        added: 0,
+        keys,
         whole,
         shaders,
         shaders_whole,
@@ -422,45 +378,34 @@ fn read_keys(path: &Path) -> HashSet<String> {
 }
 
 // Adapted from hodenbaer #1521 (dd6bfd84), following HailLucifer666 #1090.
-/// Every valid key line, in file order, handed to `line`; whether the scan
-/// reached the end of the input. A read error leaves a prefix behind, and a
-/// caller that rewrites the file must not act on one: the rest may hold the
-/// newest draws. Skipped malformed lines do not count as an early stop - they
-/// are not keys, and dropping them is why the file is rewritten at all.
-fn scan_key_lines(mut reader: impl BufRead, mut line: impl FnMut(&str)) -> bool {
+fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     // Both files contain the 32 lowercase hex digits of key_of or quad_key.
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
     const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
+    let mut keys = HashSet::new();
     let mut buf = Vec::with_capacity(MAX_LINE);
     loop {
         buf.clear();
         match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
-            Ok(0) => return true,
-            Err(_) => return false,
+            Ok(0) | Err(_) => break,
             Ok(MAX_LINE) => {
                 if !buf.ends_with(b"\n") && reader.skip_until(b'\n').is_err() {
-                    return false;
+                    break;
                 }
                 continue;
             }
             Ok(_) => {}
         }
-        let text = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
-        if text.len() == 32 && text.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            line(std::str::from_utf8(text).expect("ASCII hex"));
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            let key = std::str::from_utf8(line).expect("ASCII hex");
+            if !keys.contains(key) {
+                keys.insert(key.to_owned());
+            }
         }
     }
-}
-
-fn read_key_lines(reader: impl BufRead) -> HashSet<String> {
-    let mut keys = HashSet::new();
-    scan_key_lines(reader, |key| {
-        if !keys.contains(key) {
-            keys.insert(key.to_owned());
-        }
-    });
     keys
 }
 
@@ -487,7 +432,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         let mut noted = NOTED.lock().unwrap_or_else(|e| e.into_inner());
         let noted = noted.as_mut()?;
         (
-            noted.take_records(&disk.initial_keys),
+            std::mem::take(&mut noted.fresh),
             std::mem::take(&mut noted.fresh_shaders),
             std::mem::take(&mut noted.fresh_quads),
             std::mem::take(&mut noted.fresh_drawn),
@@ -497,11 +442,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         return None;
     }
     let new_shaders: Vec<_> = fresh_shaders.into_iter().filter(|s| !disk.shaders.contains(&s.hash)).collect();
-    // Creations queued before the first scan still need the disk check.
-    let new: Vec<_> = fresh
-        .into_iter()
-        .filter(|(key, _)| !disk.initial_keys.contains(key))
-        .collect();
+    let new: Vec<_> = fresh.into_iter().filter(|(key, _)| !disk.keys.contains(key)).collect();
     let new_quads: Vec<_> = fresh_quads.into_iter().filter(|key| !disk.quads.contains(key)).collect();
     let new_drawn: Vec<_> = fresh_drawn.into_iter().filter(|key| !disk.drawn.contains(key)).collect();
     let put_back = |new_shaders, new, new_quads: Vec<String>, new_drawn: Vec<String>| {
@@ -535,8 +476,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
         }
     }
     let count = new.len();
-    disk.added += count;
-    drop(new);
+    disk.keys.extend(new.into_iter().map(|(key, _)| key));
     if !new_quads.is_empty() {
         match append_keys(&dir.join(QUADS_FILE), &new_quads) {
             Ok(()) => disk.quads.extend(new_quads),
@@ -555,7 +495,7 @@ pub(crate) fn save() -> Option<std::io::Result<(usize, usize)>> {
             }
         }
     }
-    Some(Ok((count, disk.initial_keys.len() + disk.added)))
+    Some(Ok((count, disk.keys.len())))
 }
 
 // Bound both the payload and the number of records awaiting hashing.
@@ -867,67 +807,10 @@ pub(crate) fn quads() -> HashSet<String> {
     read_keys(&dir.join(QUADS_FILE))
 }
 
-/// The keys a drawn history holds, bounded to [`DRAWN_MOST`] by each key's last
-/// line, and the keys to write back when the file holds more lines than that or
-/// repeats one. `None` means leave the file alone: a read error left only a
-/// prefix, and writing it back would drop the newest draws.
-fn bounded_drawn(reader: impl BufRead) -> (HashSet<String>, Option<Vec<String>>) {
-    let mut lines = Vec::new();
-    let complete = scan_key_lines(reader, |key| lines.push(key.to_owned()));
-    if !complete {
-        return (lines.into_iter().collect(), None);
-    }
-    // Newest first, by each key's last line, so a key drawn again in a later
-    // run keeps the place its last draw earned.
-    let mut kept: Vec<String> = Vec::with_capacity(DRAWN_MOST.min(lines.len()));
-    let mut seen = HashSet::new();
-    for key in lines.iter().rev() {
-        if kept.len() == DRAWN_MOST {
-            break;
-        }
-        if seen.insert(key.clone()) {
-            kept.push(key.clone());
-        }
-    }
-    let rewrite = (kept.len() < lines.len()).then(|| kept.iter().rev().cloned().collect());
-    (kept.into_iter().collect(), rewrite)
-}
-
-/// Writes `keys` a line each through a file beside `path` renamed over it, so a
-/// kill leaves the old history or the new one, never a torn one. The temporary
-/// name carries the process id, so a stale file from a killed run is not reused.
-fn write_whole(path: &Path, keys: &[String]) -> io::Result<()> {
-    let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = path.with_file_name(format!("{name}.{}", std::process::id()));
-    let written = (|| {
-        let mut out = BufWriter::new(std::fs::File::create(&temp)?);
-        for key in keys {
-            writeln!(out, "{key}")?;
-        }
-        out.flush()?;
-        out.get_ref().sync_data()
-    })();
-    if let Err(e) = written {
-        let _ = std::fs::remove_file(&temp);
-        return Err(e);
-    }
-    std::fs::rename(&temp, path)
-}
-
-/// The keys of the graphics pipelines actually drawn in earlier runs, bounded
-/// to the newest [`DRAWN_MOST`]. The file is shortened to those only after a
-/// complete read found more lines or a repeat.
+/// The keys of the graphics pipelines actually drawn in earlier runs.
 pub(crate) fn drawn() -> HashSet<String> {
     let Some(dir) = super::blobs::dir() else { return HashSet::new() };
-    let path = dir.join(DRAWN_FILE);
-    let Ok(file) = std::fs::File::open(&path) else { return HashSet::new() };
-    let (keys, rewrite) = bounded_drawn(BufReader::new(file));
-    if let Some(kept) = rewrite {
-        if let Err(e) = write_whole(&path, &kept) {
-            tracing::warn!(error = %e, path = %path.display(), "drawn pipelines: the history is not shortened");
-        }
-    }
-    keys
+    read_keys(&dir.join(DRAWN_FILE))
 }
 
 type Shaders = Vec<(&'static str, String)>;
@@ -1088,16 +971,8 @@ impl<'a> Reader<'a> {
         self.bytes(4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes)
     }
 
-    /// The record stores the 16 hex digits as a little-endian u64.
-    fn shader_hash(&mut self) -> Option<String> {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let bytes = self.bytes(8)?;
-        let mut hash = String::with_capacity(16);
-        for &byte in bytes.iter().rev() {
-            hash.push(HEX[(byte >> 4) as usize] as char);
-            hash.push(HEX[(byte & 15) as usize] as char);
-        }
-        Some(hash)
+    fn u64(&mut self) -> Option<u64> {
+        self.bytes(8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
     }
 }
 
@@ -1108,7 +983,7 @@ fn header(body: &[u8]) -> Option<(Shaders, Option<&[u8]>)> {
     let mut shaders = Vec::with_capacity(usize::from(count));
     for _ in 0..count {
         let stage = *STAGES.get(usize::from(at.u8()?))?;
-        shaders.push((stage, at.shader_hash()?));
+        shaders.push((stage, format!("{:016x}", at.u64()?)));
     }
     Some((shaders, (at.u8()? != 0).then_some(at.0)))
 }
@@ -1117,102 +992,49 @@ fn record_key(shaders: &[(&str, String)], graphics: Option<&GraphicsState>) -> S
     super::make::key_of(shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())), graphics)
 }
 
-/// Reject incomplete subobjects before decoding can probe target formats.
-fn validate_stream(bytes: &[u8]) -> Option<()> {
-    let mut at = Reader(bytes);
-    while !at.0.is_empty() {
-        at.subobject()?;
-    }
-    Some(())
-}
-
-/// The save index and Balanced preparation need the key but do not replay
-/// the graphics state. Decode from the current record without retaining it.
-fn keyed_shaders(body: &[u8]) -> Option<(String, Shaders)> {
+/// The save index reuses the record buffer. Decode directly from that borrow.
+fn indexed_key(body: &[u8]) -> Option<String> {
     let (shaders, bytes) = header(body)?;
     let graphics = match bytes {
-        Some(bytes) => {
-            validate_stream(bytes)?;
-            Some(Stream::decode(bytes)?)
-        }
+        Some(bytes) => Some(Stream::decode(bytes)?),
         None => None,
     };
-    Some((record_key(&shaders, graphics.as_ref()), shaders))
+    Some(record_key(&shaders, graphics.as_ref()))
 }
 
-fn indexed_key(body: &[u8]) -> Option<String> {
-    keyed_shaders(body).map(|(key, _)| key)
-}
-
-fn history() -> Option<BufReader<std::fs::File>> {
-    let file = std::fs::File::open(super::blobs::dir()?.join(FILE)).ok()?;
-    Some(BufReader::with_capacity(IO_BUFFER, file))
-}
-
-fn read_selected(
-    input: impl Read,
-    mut include: impl FnMut(&str) -> bool,
-) -> io::Result<HashSet<String>> {
-    let mut needed = HashSet::new();
-    read_records(input, TAG, |body| {
-        let Some((key, shaders)) = keyed_shaders(body) else {
-            return false;
-        };
-        if include(&key) {
-            needed.extend(shaders.into_iter().map(|(_, hash)| hash));
-        }
-        true
-    })?;
-    Ok(needed)
-}
-
-/// Shader hashes needed by at least one selected pipeline.
-pub(super) fn selected_shaders(include: impl FnMut(&str) -> bool) -> HashSet<String> {
-    let Some(input) = history() else {
-        return HashSet::new();
-    };
-    read_selected(input, include).unwrap_or_default()
-}
-
-fn listed(body: &[u8], streams: &mut HashMap<u64, Rc<Stream>>) -> Option<Listed> {
+fn listed<'a>(body: &'a [u8], streams: &mut HashMap<&'a [u8], Rc<Stream>>) -> Option<Listed> {
     let (shaders, bytes) = header(body)?;
     let state = if let Some(bytes) = bytes {
-        use std::hash::BuildHasher;
-        // Hash the full stream only once, even on a miss or table resize.
-        // A collision may displace an entry, never change a listed stream.
-        let hash = streams.hasher().hash_one(bytes);
-        if let Some(stream) = streams.get(&hash).filter(|s| s.bytes.as_ref() == bytes) {
-            Some(Rc::clone(stream))
-        } else {
-            // Only complete streams survive reuse of the record buffer.
-            validate_stream(bytes)?;
-            let stream = Stream::new(bytes);
-            streams.insert(hash, Rc::clone(&stream));
-            Some(stream)
+        // Validate before interning so replay stops at the same record as the save index.
+        let mut at = Reader(bytes);
+        while !at.0.is_empty() {
+            at.subobject()?;
         }
+        Some(Rc::clone(streams.entry(bytes).or_insert_with(|| Stream::new(bytes))))
     } else {
         None
     };
     Some(Listed { shaders, state })
 }
 
-/// Replay keeps the creations in file order through the last whole record.
-fn read_list(input: impl Read) -> io::Result<(Vec<Listed>, u64)> {
+/// The records of a file's bytes, and the length up to the last whole one
+/// (0 for a file of another tag, or none).
+fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
+    // Borrow the keys from the input. Only complete stream bytes survive parsing.
     let mut streams = HashMap::new();
     let mut records = Vec::new();
-    let whole = read_records(input, TAG, |body| {
-        let Some(record) = listed(body, &mut streams) else {
-            return false;
-        };
-        records.push(record);
-        true
-    })?;
-    Ok((records, whole))
-}
-
-#[cfg(test)]
-fn parse(bytes: &[u8]) -> (Vec<Listed>, u64) {
-    read_list(bytes).unwrap()
+    if !bytes.starts_with(TAG) {
+        return (records, 0);
+    }
+    let mut at = Reader(&bytes[TAG.len()..]);
+    let mut whole = TAG.len();
+    while let Some(record) = at.u32().and_then(|len| Some((len, at.bytes(len as usize)?))).and_then(|(len, body)| {
+        listed(body, &mut streams).map(|l| (len, l))
+    }) {
+        whole += 4 + record.0 as usize;
+        records.push(record.1);
+    }
+    (records, whole as u64)
 }
 
 #[cfg(test)]
@@ -1237,86 +1059,6 @@ mod stream_tests {
         out
     }
 
-    #[repr(C)]
-    struct InputLayout(u64, D3D12_INPUT_LAYOUT_DESC);
-
-    #[test]
-    fn recording_keeps_layout_lengths_and_surrounding_state() {
-        let element = D3D12_INPUT_ELEMENT_DESC {
-            SemanticName: PCSTR(c"COLOR".as_ptr().cast()),
-            SemanticIndex: 2,
-            Format: DXGI_FORMAT(28),
-            InputSlot: 3,
-            AlignedByteOffset: 16,
-            InputSlotClass: D3D12_INPUT_CLASSIFICATION(1),
-            InstanceDataStepRate: 4,
-        };
-        let elements = [
-            element,
-            D3D12_INPUT_ELEMENT_DESC {
-                SemanticName: PCSTR(c"UV".as_ptr().cast()),
-                SemanticIndex: 5,
-                ..element
-            },
-        ];
-        let layout = InputLayout(
-            u64::from(INPUT_LAYOUT),
-            D3D12_INPUT_LAYOUT_DESC {
-                pInputElementDescs: elements.as_ptr(),
-                NumElements: 2,
-            },
-        );
-        let mask = [9u32, 0x12345678];
-        let samples = [17u32, 1, 0, 0xabcdef01];
-        let mut record = Record::new(true);
-        // SAFETY: complete subobjects, with live elements and static names.
-        unsafe {
-            record.subobject(9, mask.as_ptr().cast(), size_of_val(&mask));
-            record.subobject(
-                INPUT_LAYOUT,
-                std::ptr::from_ref(&layout).cast(),
-                size_of_val(&layout),
-            );
-            record.subobject(17, samples.as_ptr().cast(), size_of_val(&samples));
-        }
-
-        let mut data = 2u32.to_le_bytes().to_vec();
-        for (name, index) in [(b"COLOR".as_slice(), 2u32), (b"UV".as_slice(), 5)] {
-            data.extend_from_slice(&(name.len() as u32).to_le_bytes());
-            data.extend_from_slice(name);
-            for field in [index, 28, 3, 16, 1, 4] {
-                data.extend_from_slice(&field.to_le_bytes());
-            }
-        }
-        let mut expected = vec![0, 1];
-        expected.extend(subobject(9, &0x12345678u32.to_le_bytes()));
-        expected.extend(subobject(INPUT_LAYOUT, &data));
-        expected.extend(subobject(
-            17,
-            &[1, 0, 0, 0, 0, 0, 0, 0, 1, 0xef, 0xcd, 0xab],
-        ));
-        assert_eq!(record.body(), expected);
-    }
-
-    #[test]
-    fn recording_distinguishes_absent_and_empty_layouts() {
-        let mut record = Record::new(true);
-        let mut layout = InputLayout(u64::from(INPUT_LAYOUT), D3D12_INPUT_LAYOUT_DESC::default());
-        // SAFETY: a complete layout with no elements, first null and then an empty array.
-        unsafe {
-            let size = size_of_val(&layout);
-            record.subobject(INPUT_LAYOUT, std::ptr::from_ref(&layout).cast(), size);
-            assert_eq!(record.body(), [0, 1]);
-            layout.1.pInputElementDescs = std::ptr::NonNull::dangling().as_ptr();
-            record.subobject(INPUT_LAYOUT, std::ptr::from_ref(&layout).cast(), size);
-        }
-
-        let mut expected = vec![0, 1];
-        expected.extend(subobject(INPUT_LAYOUT, &0u32.to_le_bytes()));
-        assert_eq!(record.body(), expected);
-        assert_eq!(Record::new(false).body(), [0, 0]);
-    }
-
     #[test]
     #[ignore = "run alone with LARP_WARP=1 and a private LARP_TEST_COMPUTE_CONTAINER"]
     fn warp_preparation_keeps_drawn_history_without_opening_hardware() {
@@ -1327,16 +1069,7 @@ mod stream_tests {
         std::fs::create_dir(&root).unwrap();
         let mut file = TAG.to_vec();
         push(&mut file, 1, Some(&[]));
-        // A torn subobject after a target requiring a format probe must
-        // reject the entire record before any hardware lookup.
-        let mut targets = [0u8; 36];
-        targets[..4].copy_from_slice(&86u32.to_le_bytes());
-        targets[32..].copy_from_slice(&1u32.to_le_bytes());
-        let mut invalid = subobject(15, &targets);
-        invalid.push(0);
-        push(&mut file, 2, Some(&invalid));
         let list = parse(&file).0;
-        assert_eq!(list.len(), 1);
         std::fs::write(root.join(FILE), file).unwrap();
         std::fs::write(root.join(DRAWN_FILE), list[0].key()).unwrap();
         super::super::use_pipeline_cache(root.clone());
@@ -1353,80 +1086,6 @@ mod stream_tests {
         std::fs::remove_dir_all(root).unwrap();
         assert!(!probed_history, "drawn manifest opened hardware");
         assert!(!crate::host::hardware_host_attempted(), "translation cache opened hardware");
-    }
-
-    #[test]
-    fn selected_shaders_keep_all_hash_digits_and_stop_at_invalid_records() {
-        let mut file = TAG.to_vec();
-        push(&mut file, 0x0123_4567_89ab_cdef, None);
-        push(&mut file, 0, Some(&[1, 2, 3]));
-        push(&mut file, 42, None);
-        assert_eq!(
-            read_selected(file.as_slice(), |_| true).unwrap(),
-            HashSet::from(["0123456789abcdef".to_owned()])
-        );
-    }
-
-    #[test]
-    fn history_selection_matches_replay_at_every_truncation() {
-        let mut file = TAG.to_vec();
-        push(&mut file, 1, None);
-        push(&mut file, 1, Some(&[]));
-        push(&mut file, 2, Some(&subobject(9, &42u32.to_le_bytes())));
-        push(&mut file, 2, Some(&subobject(9, &42u32.to_le_bytes())));
-        push(&mut file, 3, None);
-        let records = parse(&file).0;
-        let selected = [records[1].key(), records[2].key()];
-        for len in 0..=file.len() {
-            let bytes = &file[..len];
-            let (items, whole) = read_list(BufReader::with_capacity(3, bytes)).unwrap();
-            let (_, saved) = index_records(bytes, TAG, indexed_key).unwrap();
-            assert_eq!(whole, saved);
-            let expected: HashSet<_> = items
-                .into_iter()
-                .filter(|item| selected.contains(&item.key()))
-                .flat_map(|item| item.shaders.into_iter().map(|(_, hash)| hash))
-                .collect();
-            let got = read_selected(BufReader::with_capacity(3, bytes), |key| {
-                selected.iter().any(|s| s == key)
-            })
-            .unwrap();
-            assert_eq!(got, expected, "length {len}");
-        }
-    }
-
-    #[test]
-    fn history_read_errors_discard_partial_results() {
-        struct Failed;
-        impl Read for Failed {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::ErrorKind::UnexpectedEof.into())
-            }
-        }
-        let mut file = TAG.to_vec();
-        push(&mut file, 1, None);
-        assert!(read_list(file.as_slice().chain(Failed)).is_err());
-        assert!(read_selected(file.as_slice().chain(Failed), |_| true).is_err());
-        file.extend_from_slice(&u32::MAX.to_le_bytes());
-        assert_eq!(parse(&file).0.len(), 1);
-        assert_eq!(read_selected(file.as_slice(), |_| true).unwrap().len(), 1);
-    }
-
-    #[test]
-    fn a_hash_match_never_substitutes_a_different_stream() {
-        use std::hash::BuildHasher;
-        let mut streams = HashMap::new();
-        let stream = subobject(9, &42u32.to_le_bytes());
-        let mut record = Record::new(true);
-        record.state = Some(stream.clone());
-        let hash = streams.hasher().hash_one(stream.as_slice());
-        let other = Stream::new(&subobject(9, &17u32.to_le_bytes()));
-        streams.insert(hash, Rc::clone(&other));
-        let body = record.body();
-        let item = listed(&body, &mut streams).unwrap();
-        assert_eq!(item.state.as_ref().unwrap().bytes.as_ref(), stream);
-        assert!(!Rc::ptr_eq(item.state.as_ref().unwrap(), &other));
-        assert_eq!(item.key(), indexed_key(&body).unwrap());
     }
 
     #[test]
@@ -1529,42 +1188,13 @@ mod stream_tests {
 /// Every creation the file holds; empty with no cache
 /// folder or no file.
 pub(crate) fn list() -> Vec<Listed> {
-    let Some(input) = history() else {
-        return Vec::new();
-    };
-    read_list(input).unwrap_or_default().0
+    let Some(dir) = super::blobs::dir() else { return Vec::new() };
+    parse(&std::fs::read(dir.join(FILE)).unwrap_or_default()).0
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn indexed_creations_skip_the_body_but_still_supply_missing_shaders() {
-        let shader = super::super::shader("pixel", b"missing from the shader file");
-        let shaders = std::slice::from_ref(&shader);
-        let mut record = Record::new(false);
-        record.shader(&shader);
-        let mut noted = Noted::default();
-        let index = Arc::new(HashSet::from(["known".to_owned()]));
-
-        let early = Record::new(false);
-        noted.record("early", &early, &[]);
-        let batch = noted.take_records(&index);
-        assert_eq!(batch, [("early".to_owned(), early.body())]);
-        noted.record("known", &record, shaders);
-        assert!(noted.fresh.is_empty());
-        assert_eq!(noted.fresh_shaders.len(), 1);
-        assert!(Arc::ptr_eq(&noted.fresh_shaders[0], &shader));
-
-        noted.record("new", &record, shaders);
-        noted.record("new", &record, shaders);
-        let batch = noted.take_records(&index);
-        assert_eq!(batch, [("new".to_owned(), record.body())]);
-        noted.record("new", &record, shaders);
-        assert!(noted.fresh.is_empty());
-        assert_eq!(noted.fresh_shaders.len(), 1);
-    }
 
     #[test]
     fn saving_indexes_the_same_complete_shaders_as_replay() {
@@ -1647,54 +1277,6 @@ mod tests {
         }
     }
 
-    // #1090: the history is bounded at the read, and a read that stopped early
-    // must never be written back over the file.
-    #[test]
-    fn a_read_error_never_shortens_the_history() {
-        struct Failed;
-        impl Read for Failed {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("read stopped"))
-            }
-        }
-
-        let a = "0123456789abcdef0123456789abcdef";
-        // A repeated prefix would be compacted to one line if the error were
-        // treated as EOF, replacing the history with the part that was read.
-        let input = format!("{a}\n{a}\n");
-        let (keys, rewrite) = bounded_drawn(BufReader::new(input.as_bytes().chain(Failed)));
-        assert_eq!(keys, HashSet::from([a.to_owned()]));
-        assert_eq!(rewrite, None, "a prefix must not be written over the history");
-    }
-
-    #[test]
-    fn an_oversized_history_keeps_its_newest_keys() {
-        let keys: Vec<String> = (0..DRAWN_MOST as u64 + 10).map(|n| format!("{n:032x}")).collect();
-        let text: String = keys.iter().map(|key| format!("{key}\n")).collect();
-        let (got, rewrite) = bounded_drawn(text.as_bytes());
-        let kept = rewrite.expect("an oversized history is rewritten");
-        assert_eq!(kept, keys[10..].to_vec(), "the newest draws, in file order");
-        assert_eq!(got, kept.into_iter().collect::<HashSet<_>>());
-    }
-
-    #[test]
-    fn a_history_within_the_cap_is_left_alone() {
-        let a = format!("{:032x}", 0);
-        let b = format!("{:032x}", 1);
-        let (got, rewrite) = bounded_drawn(format!("{a}\n{b}\n").as_bytes());
-        assert_eq!(rewrite, None);
-        assert_eq!(got, HashSet::from([a, b]));
-    }
-
-    #[test]
-    fn a_repeated_key_counts_as_its_later_draw() {
-        let a = format!("{:032x}", 0);
-        let b = format!("{:032x}", 1);
-        let (got, rewrite) = bounded_drawn(format!("{a}\n{b}\n{a}\n").as_bytes());
-        assert_eq!(rewrite, Some(vec![b.clone(), a.clone()]), "kept by last line");
-        assert_eq!(got, HashSet::from([a, b]));
-    }
-
     #[test]
     fn text_keys_append_once_per_line_and_read_as_a_set() -> io::Result<()> {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
@@ -1754,7 +1336,7 @@ mod tests {
             drop(lock);
             let disk = load_disk(&dir)?;
             assert_eq!((disk.whole, disk.shaders_whole), (whole, shaders_whole));
-            assert_eq!((disk.initial_keys.len(), disk.shaders.len()), (1, 1));
+            assert_eq!((disk.keys.len(), disk.shaders.len()), (1, 1));
         }
         std::fs::remove_file(shader)?;
         std::fs::remove_file(pipeline)?;

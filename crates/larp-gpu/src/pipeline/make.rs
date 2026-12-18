@@ -207,13 +207,9 @@ impl RetentionChecks {
     }
 }
 
-fn retention_mode() -> Retention {
-    static MODE: OnceLock<Retention> = OnceLock::new();
-    *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()))
-}
-
 fn extra_retention(variant: bool) -> bool {
-    let mode = retention_mode();
+    static MODE: OnceLock<Retention> = OnceLock::new();
+    let mode = *MODE.get_or_init(|| retention(&std::env::var("LARP_KEEP_GRAPHICS_PIPELINES").unwrap_or_default()));
     if mode == Retention::Default || (variant && mode != Retention::All) {
         return false;
     }
@@ -368,9 +364,7 @@ pub(crate) struct Pending {
     owner: AtomicU64,
     /// Startup preload tier ([`TIER_NONE`]..=[`TIER_PREDICTED`]).
     preload_tier: AtomicU8,
-    // Replay can skip most pipelines using the warm manifest. Reserve space
-    // for a host pipeline only when we publish one for draws or dispatches.
-    made: OnceLock<Option<Box<HostPipeline>>>,
+    made: OnceLock<Option<HostPipeline>>,
     /// What identifies it across runs (shader containers and state).
     key: String,
     /// The frame a draw or dispatch first asked for it in ([`first_ask`]).
@@ -564,18 +558,12 @@ impl Pending {
         let warming = !is_compute && !keep_preload && self.asked.load(Ordering::Relaxed) == u64::MAX;
         #[cfg(feature = "diagnostics")]
         self.evidence.record_make(is_compute, keep_preload, warming, self.first_request_frame().is_some());
-        let expected = if warming {
-            super::manifest::expected_id(&self.key)
-        } else {
-            None
-        };
+        let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
             warming,
             expected.is_some(),
-            expected
-                .as_ref()
-                .is_some_and(super::blobs::manifest_on_disk),
+            expected.as_deref().is_some_and(super::blobs::on_disk),
         );
         let skip = decision == super::manifest::Warm::Skip;
         let warmed = warm_or_make(
@@ -584,12 +572,10 @@ impl Pending {
                 forget_described();
                 let (made, passed) = super::blobs::unless_on_disk(warming, host);
                 let name = super::blobs::take_last_name();
-                let checked = match (decision, expected.as_ref()) {
-                    (super::manifest::Warm::Verify, Some(id)) => super::manifest::verified(
-                        &self.key,
-                        &super::manifest::to_hex(id),
-                        name.as_deref(),
-                    ),
+                let checked = match (decision, expected.as_deref()) {
+                    (super::manifest::Warm::Verify, Some(expected)) => {
+                        super::manifest::verified(&self.key, expected, name.as_deref())
+                    }
                     _ => true,
                 };
                 // Only graphics and mesh pipelines can ever use a manifest entry.
@@ -648,7 +634,7 @@ impl Pending {
                 &KEPT_FOR_DRAWS
             };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made.map(Box::new));
+            let _ = self.made.set(made);
             // Full fence before reading `DONE_WAITERS` in `notify_done` so a waiter
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
@@ -766,9 +752,6 @@ impl Pending {
     fn lasting(&self) -> bool {
         self.computes()
             || self.shaders.iter().any(|s| crate::draw::BAKE_PIXEL_SHADERS.contains(&s.hash.as_str()))
-            // The title's shadows: a far cascade is drawn once and kept, so a skipped caster
-            // stays missing (SousaTrashBin/larp 908203b, `LARP_SHADOW_WAIT`).
-            || (self.shaders.iter().any(|s| s.shadow) && crate::cullfirst::shadow_wait())
     }
 
     /// Graphics state of this pipeline, following `base` for quad-mask
@@ -975,7 +958,7 @@ pub(crate) fn waiting() -> u64 {
 /// Non-blocking peek: returns the host pipeline only if already compiled,
 /// without queuing, waiting, or advancing drop/quad tracking.
 pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
-    p.made.get().and_then(Option::as_deref)
+    p.made.get().and_then(Option::as_ref)
 }
 
 /// The host pipeline if it is made (or is made within the frame's budget);
@@ -994,7 +977,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                 }
             }
         }
-        return made.as_deref();
+        return made.as_ref();
     }
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
@@ -1029,7 +1012,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             );
         }
     }
-    result?.as_deref()
+    result?.as_ref()
 }
 
 fn wait_until_ready(p: &Arc<Pending>, frame: u64) {
@@ -1602,9 +1585,7 @@ fn wait_lasting(p: &Arc<Pending>, frame: u64) {
         bump(p);
         until_made(p, left);
     }
-    let elapsed = started.elapsed();
-    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
-    let waited = elapsed.min(left);
+    let waited = started.elapsed().min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.frame == frame {
@@ -1655,49 +1636,18 @@ fn until_made(p: &Pending, left: Duration) {
 
 /// The key of the quad mask variant of the pipeline with `key`.
 fn quad_key(key: &str) -> String {
-    with_quad_key(key, str::to_owned)
-}
-
-// History probes only need the key until the lookup returns. Keep both
-// the usual 32-byte base plus suffix and the hex digest on the stack.
-fn with_quad_key<T>(key: &str, use_key: impl FnOnce(&str) -> T) -> T {
-    const SUFFIX: &[u8] = b" quad mask";
-    let hash = if key.len() <= 32 {
-        let mut input = [0; 32 + SUFFIX.len()];
-        let len = key.len() + SUFFIX.len();
-        input[..key.len()].copy_from_slice(key.as_bytes());
-        input[key.len()..len].copy_from_slice(SUFFIX);
-        blake3::hash(&input[..len])
-    } else {
-        blake3::Hasher::new().update(key.as_bytes()).update(SUFFIX).finalize()
-    };
-    use_key(&hash.to_hex()[..32])
-}
-
-// Store the 32 hex digits from key_of and quad_key inline. Cloning the
-// String would allocate on every lookup and keep a second buffer on misses.
-type SharedPipelines = HashMap<[u8; 32], Arc<Pending>>;
-
-fn shared_key(key: &str) -> [u8; 32] {
-    key.as_bytes()
-        .try_into()
-        .expect("pipeline keys are 32 hex digits")
+    blake3::hash(format!("{key} quad mask").as_bytes()).to_hex()[..32].to_owned()
 }
 
 /// Title pipelines by key: the title's creation of one the list named
 /// gets the one queued or made already, and so does a second creation of
 /// the same.
-static SHARED: Mutex<Option<SharedPipelines>> = Mutex::new(None);
+static SHARED: Mutex<Option<HashMap<String, Arc<Pending>>>> = Mutex::new(None);
 
 /// The one pipeline with `p`'s key.
 pub(crate) fn shared(p: Pending) -> Arc<Pending> {
-    let key = shared_key(p.key());
     let mut shared = SHARED.lock().unwrap_or_else(|e| e.into_inner());
-    shared
-        .get_or_insert_with(HashMap::new)
-        .entry(key)
-        .or_insert_with(|| Arc::new(p))
-        .clone()
+    shared.get_or_insert_with(HashMap::new).entry(p.key.clone()).or_insert_with(|| Arc::new(p)).clone()
 }
 
 /// Hands `p` to the workers unless it is queued or made, or one of its
@@ -1784,22 +1734,11 @@ fn cut_pair(a: (&str, &str), b: (&str, &str)) -> bool {
 fn cut_limit<'a>(
     mut stages: impl Iterator<Item = (&'a str, &'a str)>,
     zero_targets: impl Fn() -> bool,
-    key_matches: impl Fn(&str) -> bool,
 ) -> usize {
     match (stages.next(), stages.next(), stages.next()) {
         (Some(("mesh", "308fb94acd6bff45")), None, None) if zero_targets() => CUT_LIMIT,
-        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - CUT_RESERVED,
-        // First-use stalls in street traffic. Match the full state only
-        // after checking the stages, so sibling states do not consume slots.
-        (Some(("mesh", "75ca820c7d95b359")), None, None)
-            if zero_targets() && key_matches("5f946e0e609d4add9440d3e58f2858b5") => CUT_LIMIT - CUT_RESERVED,
-        (Some(("mesh", "8a621a22094767f3")), Some(("pixel", "db07933e964ee6d6")), None)
-            if key_matches("0ff34c464f85f7b0f03adf107ec6ea14") => CUT_LIMIT - CUT_RESERVED,
-        (Some(("mesh", "2f1ee626aa9309a9")), Some(("pixel", "accdc6ffa5130fa5")), None)
-            if key_matches("028ab13d1892c083495ceeac5aacdca6") => CUT_LIMIT - CUT_RESERVED,
-        (Some(("mesh", "4f1f30b048242939")), Some(("pixel", "171f155a693d41b6")), None)
-            if key_matches("f3be70d1de888a30b63cb76b88c0dd31") => CUT_LIMIT - CUT_RESERVED,
-        (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - CUT_RESERVED,
+        (Some(("mesh", "87558b78c7580ac2")), None, None) if zero_targets() => CUT_LIMIT - 8,
+        (Some(a), Some(b), None) if cut_pair(a, b) => CUT_LIMIT - 8,
         _ => 0,
     }
 }
@@ -1830,43 +1769,7 @@ fn predictions() -> Predictions {
 // working set and never manufacture quad history from a prediction.
 const CUT_LIMIT: usize = 64;
 const SIBLING_LIMIT: usize = 128;
-const CUT_RESERVED: usize = 8;
-
-// Consume reserved slots first. Counting an early protected mesh against
-// the shared slots too would shrink the budget when records are reordered.
-struct CutBudget {
-    reserved: AtomicUsize,
-    shared: AtomicUsize,
-}
-
-impl CutBudget {
-    const fn new() -> Self {
-        Self { reserved: AtomicUsize::new(0), shared: AtomicUsize::new(0) }
-    }
-
-    fn reserve(&self, limit: usize) -> Option<&AtomicUsize> {
-        let take = |count: &AtomicUsize, cap| {
-            count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < cap).then_some(n + 1)).is_ok()
-        };
-        if limit == CUT_LIMIT && take(&self.reserved, CUT_RESERVED) {
-            Some(&self.reserved)
-        } else if limit != 0 && take(&self.shared, CUT_LIMIT - CUT_RESERVED) {
-            Some(&self.shared)
-        } else {
-            None
-        }
-    }
-
-    fn admit(&self, limit: usize) -> bool {
-        self.reserve(limit).is_some()
-    }
-
-    fn total(&self) -> usize {
-        self.reserved.load(Ordering::Relaxed) + self.shared.load(Ordering::Relaxed)
-    }
-}
-
-static CUTS: CutBudget = CutBudget::new();
+static CUTS: AtomicUsize = AtomicUsize::new(0);
 static PREDICTIONS_SKIPPED: AtomicU64 = AtomicU64::new(0);
 
 fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figures>) -> bool {
@@ -1874,7 +1777,7 @@ fn prediction_room(memory: Option<(u64, u64)>, card: Option<crate::cardmem::Figu
         && card.is_some_and(|f| f.target().saturating_sub(f.used) >= f.reserve())
 }
 
-fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &CutBudget) {
+fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &AtomicUsize) {
     if p.computes() || p.base.is_some() {
         return;
     }
@@ -1886,24 +1789,22 @@ fn mark_prediction(p: &Pending, lazy: bool, cuts: bool, sibling: bool, count: &C
         cut_limit(
             p.shaders.iter().map(|s| (s.stage, s.hash.as_str())),
             || p.graphics.as_ref().is_none_or(|g| g.targets.NumRenderTargets == 0),
-            |expected| p.key() == expected,
         )
     } else {
         0
     };
-    let slot = if limit != 0 {
-        let Some(slot) = count.reserve(limit) else { return };
-        Some(slot)
-    } else if sibling && matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
-        None
-    } else {
-        return;
-    };
-    // If another thread won the same key, return the slot to its original pool.
-    if p.preload_tier.compare_exchange(tier, TIER_PREDICTED, Ordering::Relaxed, Ordering::Relaxed).is_err() {
-        if let Some(slot) = slot {
-            slot.fetch_sub(1, Ordering::Relaxed);
+    if limit != 0 {
+        // The list reader and the title may race to admit the same key.
+        if count.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < limit).then_some(n + 1)).is_err() {
+            return;
         }
+    } else if !sibling || !matches!(tier, TIER_NONE | TIER_NO_DEPTH_OTHER) {
+        return;
+    }
+    if p.preload_tier.compare_exchange(tier, TIER_PREDICTED, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        && limit != 0
+    {
+        count.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1967,38 +1868,9 @@ fn listed_quad_key<'a>(recorded: &[(&str, String)], p: &'a Pending) -> Cow<'a, s
 
 /// A quad draw also uses the base pipeline. Older histories may contain
 /// just the base in quad-pipelines.txt or just the variant's drawn key.
-pub(super) fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) -> (bool, bool) {
-    let variant = quads.contains(key) || with_quad_key(key, |variant| drawn.contains(variant));
+fn drawn_history(key: &str, drawn: &HashSet<String>, quads: &HashSet<String>) -> (bool, bool) {
+    let variant = quads.contains(key) || drawn.contains(&quad_key(key));
     (variant || drawn.contains(key), variant)
-}
-
-/// One new quad draw can identify a target set shared by thousands of
-/// unrelated creations. Predict masks for previously drawn bases on those
-/// targets. Keep exact variants and the cull and bake pipelines which can
-/// block on first use (`Pending::new` assigns them the drawn tier).
-#[derive(Default)]
-struct QuadReplay {
-    targets: HashSet<String>,
-    exact: HashSet<String>,
-}
-
-impl QuadReplay {
-    fn note(&mut self, recorded: &[(&str, String)], p: &Pending, history: &HashSet<String>) {
-        if let Some(g) = &p.graphics
-            && history.contains(listed_quad_key(recorded, p).as_ref())
-        {
-            self.targets.insert(g.target_set());
-            // A shared shader may have resolved under another stage.
-            // Remember the key we will actually queue for this record.
-            self.exact.insert(p.key().to_owned());
-        }
-    }
-
-    fn select(&self, p: &Pending, drawn: &HashSet<String>, all: bool) -> bool {
-        !self.targets.is_empty()
-            && p.graphics.as_ref().is_some_and(|g| self.targets.contains(&g.target_set()))
-            && (all || p.preload_tier() == TIER_DRAWN || drawn_history(p.key(), drawn, &self.exact).0)
-    }
 }
 
 /// Select by recorded stage names and original state before resolving any
@@ -2009,7 +1881,7 @@ fn select_lazy(
     siblings: &HashSet<String>,
     predict_cuts: bool,
 ) {
-    let cuts = CutBudget::new();
+    let mut cuts = 0;
     list.retain(|record| {
         if record.shaders.is_empty() || matches!(record.shaders.as_slice(), [only] if only.0 == "compute") {
             return false;
@@ -2020,11 +1892,11 @@ fn select_lazy(
                 return true;
             }
         }
-        if predict_cuts && cuts.admit(cut_limit(
+        if predict_cuts && cuts < cut_limit(
             record.shaders.iter().map(|(stage, hash)| (*stage, hash.as_str())),
             || record.graphics().is_none_or(|g| g.targets.NumRenderTargets == 0),
-            |expected| record.key() == expected,
-        )) {
+        ) {
+            cuts += 1;
             return true;
         }
         false
@@ -2038,15 +1910,15 @@ fn select_lazy(
 /// second batch included, which the title itself creates only when its
 /// world loads.
 ///
-/// Also queue quad mask variants ([`Pending::quad_of`]). The title sets a
+/// With each listed pipeline the quad mask variant ([`Pending::quad_of`])
+/// if it draws to a target set a variant was drawn with. The title sets a
 /// quad sample mask for the fading draws of its G-buffer draw lists, LOD
 /// cross-fades and entity alpha, and one title pipeline serves its masked
 /// and unmasked draws:
 /// which pipelines fade is said only at the draw, but a creation
 /// says what it draws to. In one run 382 of the 451 pipelines with a
 /// variant drew to the two six-target sets, which 6,924 of the listed
-/// creations do. Full replay narrows those sets with [`QuadReplay`].
-/// Lazy replay uses exact mask history. Optional predictions
+/// creations do. Lazy replay uses exact mask history. Optional predictions
 /// add only bounded base keys before loading any shader containers.
 fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressCounts) {
     let listing = Listing::begin(&LISTING);
@@ -2088,7 +1960,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
         };
         let selected = list.len();
         let stored_shaders = containers.len();
-        let mut quads = QuadReplay::default();
+        let mut target_sets = HashSet::new();
         let [mut queued, mut variants, mut without_shader, mut drawn_marked] = [0u64; 4];
         let resolved = list.into_iter().filter_map(|listed| {
             let shaders: Option<Vec<Arc<Shader>>> = listed
@@ -2102,7 +1974,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
                     && with_variant.contains(&listed.key())
                     && let Some(g) = listed.graphics()
                 {
-                    quads.targets.insert(g.target_set());
+                    target_sets.insert(g.target_set());
                 }
                 without_shader += 1;
                 return None;
@@ -2114,8 +1986,11 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
                 without_shader += 1;
                 return None;
             }
-            if !lazy && !with_variant.is_empty() {
-                quads.note(&listed.shaders, &p, with_variant);
+            if !lazy && !with_variant.is_empty()
+                && let Some(g) = &p.graphics
+                && with_variant.contains(listed_quad_key(&listed.shaders, &p).as_ref())
+            {
+                target_sets.insert(g.target_set());
             }
             Some(shared(p))
         });
@@ -2156,9 +2031,9 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
             // into shared handles, releasing its shader names as we go, then
             // queue bases and variants in the original order.
             let pending: Vec<_> = resolved.collect();
-            let all = quad_variant_waits() || retention_mode() == Retention::All;
             for p in pending {
-                let variant = quads.select(&p, drawn_keys, all);
+                let variant = !target_sets.is_empty()
+                    && p.graphics.as_ref().is_some_and(|g| target_sets.contains(&g.target_set()));
                 enqueue(p, variant);
             }
         }
@@ -2171,7 +2046,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
             queued,
             quad_mask_variants = variants,
             drawn_preloads = drawn_marked,
-            their_target_sets = quads.targets.len(),
+            their_target_sets = target_sets.len(),
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -2218,7 +2093,6 @@ pub(super) fn startup_active() -> bool {
 
 fn end_startup() {
     set_worker_phase(&HOLD, false);
-    super::blobs::finish_shadows();
     if let Some(observer) = super::PSO_OBSERVER.get() {
         (observer.drained)();
     }
@@ -2322,7 +2196,7 @@ pub fn wait_until_all_made() {
         kept_compute = KEPT_COMPUTE.load(Ordering::Relaxed),
         preload_ram_skipped = PRELOAD_RAM_SKIPPED.load(Ordering::Relaxed),
         kept_preloaded = KEPT_PRELOADED.load(Ordering::Relaxed),
-        cut_preloads = CUTS.total(),
+        cut_preloads = CUTS.load(Ordering::Relaxed),
         predictions_skipped = PREDICTIONS_SKIPPED.load(Ordering::Relaxed),
         "pipelines: the title's render phases are built, it was held until every queued pipeline was made"
     );
@@ -2395,7 +2269,10 @@ impl StallWatch {
 
 const STALLED_TAIL: usize = 4;
 
-fn stalled_jobs(map: &SharedPipelines, startup: bool) -> Option<Vec<(&'static str, Arc<Pending>)>> {
+fn stalled_jobs(
+    map: &HashMap<String, Arc<Pending>>,
+    startup: bool,
+) -> Option<Vec<(&'static str, Arc<Pending>)>> {
     // A single job can stall a full startup listing (#1142) before it
     // enters the driver. Once per stall, look through the whole startup
     // map. Keep the smaller bound during gameplay to limit lock time.
@@ -2727,9 +2604,7 @@ fn wait(p: &Pending, frame: u64) {
     } else {
         until_made(p, left);
     }
-    let elapsed = started.elapsed();
-    crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, elapsed.as_micros() as u64);
-    let waited = elapsed.min(left);
+    let waited = started.elapsed().min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
@@ -2740,7 +2615,7 @@ fn wait(p: &Pending, frame: u64) {
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(
         crate::copystat::C::PipelineWaitUs,
-        elapsed.as_micros() as u64,
+        started.elapsed().as_micros() as u64,
     );
     #[cfg(feature = "diagnostics")]
     p.evidence.budget_wait_us.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -3118,26 +2993,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-/// Default in-world cap for `logical` threads. Below 16 threads this stays
-/// `(logical / 6).clamp(1, 3)` (MiniXS #501 — 2 on 6C/12T), so the translator
-/// and recording threads keep their cores. From 16 threads it grows by one
-/// worker per five threads up to 6 (#168: 28 threads made 3 at a time).
-fn default_in_world_cap(logical: usize) -> usize {
-    if logical < 16 {
-        (logical / 6).clamp(1, 3)
-    } else {
-        (logical / 5).clamp(3, 6)
-    }
-}
-
 /// How many pipeline workers may run concurrently during active gameplay
-/// (`!bulk_building()`): [`default_in_world_cap`], overrideable via
-/// `LARP_IN_WORLD_PIPELINE_WORKERS`.
+/// (`!bulk_building()`): `(logical / 6).clamp(1, 3)` (MiniXS #501, 2 on 6C/12T),
+/// overrideable via `LARP_IN_WORLD_PIPELINE_WORKERS`.
 fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = default_in_world_cap(logical);
+        let default = (logical / 6).clamp(1, 3);
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
@@ -3254,7 +3117,9 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
             return None;
         }
         let bulk = bulk_building();
-        if bulk && queue.pause_for_memory(worker, compile_headroom) {
+        let mut headroom = None;
+        let mut sample = || *headroom.get_or_insert_with(avail_memory_headroom);
+        if bulk && queue.pause_for_memory(worker, &mut sample) {
             queue.done(worker);
             // Hand the wake to another eligible worker before parking. Worker
             // zero always drains, even if this was the only job enqueued.
@@ -3269,7 +3134,7 @@ fn next<'a>(worker: usize, plan: &WorkerPlan, current_bulk: &'a mut Option<bool>
         if matches!(work, Work::Any) && crate::drivercache::pressure_check_pending()
             && PHASE_PRELOADS.enabled(bulk)
             && let Some(floor) = drawn_floor
-            && let Some(delay) = queue.preload_delay(floor, Instant::now(), avail_memory_headroom)
+            && let Some(delay) = queue.preload_delay(floor, Instant::now(), sample)
         {
             queue.done(worker);
             queue = work.signal().wait_timeout(queue, delay)
@@ -3371,31 +3236,6 @@ fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, cap
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
 
-/// The most pipelines `prepare-shaders` builds at once. The title is not
-/// running, so more of the memory is free than [`memory_cap`] counts on.
-fn offline_workers_for(logical: usize, ram_gib: Option<u64>, amd: bool) -> usize {
-    let memory = match ram_gib {
-        Some(gb) if gb <= 16 => 4,
-        Some(gb) if gb <= 24 => 8,
-        Some(gb) if gb <= 32 => 14,
-        Some(gb) if gb <= 64 => 20,
-        Some(_) => 24,
-        None => 8,
-    };
-    // Leave two for the driver's own compiler threads and the writers.
-    let logical = if logical >= 8 { logical - 2 } else { logical };
-    logical.min(memory).min(if amd { 8 } else { usize::MAX }).max(1)
-}
-
-/// The ceiling for a `prepare-shaders` run now: one worker for each GiB of
-/// free memory and commit, whichever is less. `compile_budget` lowers it
-/// again while memory runs short.
-pub(super) fn hardware_prepare_workers(logical: usize, amd: bool) -> usize {
-    let most = offline_workers_for(logical, total_ram_gib(), amd);
-    let free = avail_memory_headroom().map(|(commit, ram)| commit.min(ram) >> 30);
-    free.map_or(most, |gb| most.min(usize::try_from(gb).unwrap_or(usize::MAX).max(THROTTLED_WORKERS)))
-}
-
 /// Free physical RAM each pipeline worker is sized for at the start
 /// ([`fit_to_free_ram`]): a translation and the driver's compile, with the
 /// title loading alongside (#244: 8 workers on a 32 GiB PC still ran it
@@ -3480,156 +3320,6 @@ fn worker_count() -> WorkerPlan {
 /// Managed pagefile while virtual commit still looks healthy (#239).
 pub(crate) fn avail_memory_headroom() -> Option<(u64, u64)> {
     memory_status().map(|m| (m.ull_avail_page_file, m.ull_avail_phys))
-}
-
-/// [`avail_memory_headroom`] for the pipeline compile throttle alone, with
-/// the room a paging file can still grow into on the commit side (#1657).
-/// Windows grows a System Managed paging file only once commit presses
-/// against the current limit, so `ullAvailPageFile` alone keeps bulk compile
-/// at one or two workers before Windows ever grows it. Free physical RAM
-/// still limits it as before, and growth stops counting once the paging
-/// file's drive is down to [`PAGEFILE_DISK_RESERVE`]. The other callers of
-/// `avail_memory_headroom` (preloads, upload heaps, the driver cache's trim)
-/// keep the plain figure: they give memory back before the file has to grow.
-pub(crate) fn compile_headroom() -> Option<(u64, u64)> {
-    memory_status().map(|m| compile_headroom_for(&m, pagefile_growth()))
-}
-
-fn compile_headroom_for(m: &MemoryStatusEx, growth: u64) -> (u64, u64) {
-    (m.ull_avail_page_file.saturating_add(growth), m.ull_avail_phys)
-}
-
-/// Free space left on a paging file's drive before its growth stops counting
-/// as commit headroom: room for the driver's shader cache and for Windows.
-const PAGEFILE_DISK_RESERVE: u64 = 10 << 30;
-const PAGE_BYTES: u64 = 4096;
-
-/// One paging file: its drive (`C:\`), current size and the most Windows
-/// lets it grow to, in bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct PageFile {
-    drive: Option<String>,
-    size: u64,
-    max: u64,
-}
-
-/// Bytes the paging files can still grow by, per drive at most the drive's
-/// free space above the reserve. A fixed-size file (or an unknown drive)
-/// adds nothing, which keeps the old behaviour.
-fn growth_room(files: &[PageFile], free_on: impl Fn(&str) -> Option<u64>) -> u64 {
-    let mut drives: Vec<(&str, u64)> = Vec::new();
-    for f in files {
-        let Some(drive) = f.drive.as_deref() else { continue };
-        let grow = f.max.saturating_sub(f.size);
-        match drives.iter_mut().find(|(d, _)| d.eq_ignore_ascii_case(drive)) {
-            Some((_, room)) => *room = room.saturating_add(grow),
-            None => drives.push((drive, grow)),
-        }
-    }
-    drives
-        .into_iter()
-        .map(|(drive, grow)| grow.min(free_on(drive).map_or(0, |free| free.saturating_sub(PAGEFILE_DISK_RESERVE))))
-        .fold(0u64, u64::saturating_add)
-}
-
-/// `C:\` from `\??\C:\pagefile.sys`.
-fn pagefile_drive(name: &str) -> Option<String> {
-    let path = name.strip_prefix(r"\??\").unwrap_or(name);
-    let b = path.as_bytes();
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then(|| path[..3].to_owned())
-}
-
-/// The paging files in a `SystemPageFileInformationEx` buffer (x64 layout:
-/// next entry offset, size, in use, peak, name as a `UNICODE_STRING` whose
-/// text the kernel copies into the same buffer, then minimum and maximum
-/// size, all sizes in pages). `base` is the buffer's address, to find names.
-fn parse_pagefiles(buf: &[u8], base: usize) -> Vec<PageFile> {
-    let u32_at = |at: usize| buf.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
-    let mut files = Vec::new();
-    let mut at = 0usize;
-    while let (Some(next), Some(size), Some(max)) = (u32_at(at), u32_at(at + 4), u32_at(at + 36)) {
-        let name = (|| {
-            let len = buf.get(at + 16..at + 18).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize)?;
-            let ptr = buf.get(at + 24..at + 32).map(|b| u64::from_le_bytes(b.try_into().unwrap()) as usize)?;
-            let start = ptr.checked_sub(base)?;
-            let bytes = buf.get(start..start.checked_add(len)?)?;
-            let wide: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-            Some(String::from_utf16_lossy(&wide))
-        })();
-        files.push(PageFile {
-            drive: name.as_deref().and_then(pagefile_drive),
-            size: u64::from(size) * PAGE_BYTES,
-            max: u64::from(max) * PAGE_BYTES,
-        });
-        if next == 0 || files.len() >= 16 {
-            break;
-        }
-        at = at.saturating_add(next as usize);
-    }
-    files
-}
-
-#[cfg(target_arch = "x86_64")]
-fn query_pagefiles() -> Vec<PageFile> {
-    use std::ffi::c_void;
-    #[link(name = "ntdll", kind = "raw-dylib")]
-    unsafe extern "system" {
-        fn NtQuerySystemInformation(class: u32, info: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
-    }
-    const SYSTEM_PAGEFILE_INFORMATION_EX: u32 = 144;
-    let mut buf = vec![0u8; 4096];
-    let mut ret_len = 0u32;
-    // SAFETY: querying SystemPageFileInformationEx into a 4 KiB buffer that
-    // outlives the parse; an unknown class (Wine, old Windows) only fails.
-    let st = unsafe {
-        NtQuerySystemInformation(SYSTEM_PAGEFILE_INFORMATION_EX, buf.as_mut_ptr().cast(), buf.len() as u32, &mut ret_len)
-    };
-    if st < 0 || ret_len == 0 {
-        return Vec::new();
-    }
-    let base = buf.as_ptr() as usize;
-    parse_pagefiles(&buf[..(ret_len as usize).min(buf.len())], base)
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn query_pagefiles() -> Vec<PageFile> {
-    Vec::new()
-}
-
-fn drive_free(drive: &str) -> Option<u64> {
-    unsafe extern "system" {
-        fn GetDiskFreeSpaceExW(dir: *const u16, caller: *mut u64, total: *mut u64, free: *mut u64) -> i32;
-    }
-    let wide: Vec<u16> = drive.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut free = 0u64;
-    // SAFETY: NUL-terminated path; the two counts we don't need may be null.
-    (unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), std::ptr::null_mut(), std::ptr::null_mut(), &mut free) } != 0)
-        .then_some(free)
-}
-
-/// [`growth_room`] for this PC, sampled at most every two seconds: callers
-/// check headroom before each pipeline job.
-fn pagefile_growth() -> u64 {
-    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, room)) = *last
-        && at.elapsed() < Duration::from_secs(2)
-    {
-        return room;
-    }
-    let files = query_pagefiles();
-    let room = growth_room(&files, drive_free);
-    let first = last.is_none();
-    *last = Some((Instant::now(), room));
-    drop(last);
-    if first && room > 0 {
-        tracing::info!(
-            growth_mb = room >> 20,
-            files = ?files,
-            "host pipeline workers: counting room the Windows paging file can still grow into as commit headroom"
-        );
-    }
-    room
 }
 
 const CRITICAL_BYTES: u64 = 1 << 30;
@@ -4097,13 +3787,6 @@ fn say_drained() {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn in_world_cap_keeps_small_cpus_and_grows_on_big_ones() {
-        let caps: Vec<_> = [2, 4, 6, 8, 12, 14, 16, 20, 24, 28, 32, 64]
-            .into_iter().map(super::default_in_world_cap).collect();
-        assert_eq!(caps, [1, 1, 1, 1, 2, 2, 3, 4, 4, 5, 6, 6]);
-    }
-
     use super::*;
 
     #[test]
@@ -4548,7 +4231,7 @@ mod tests {
         let mut map = HashMap::with_capacity(100_000);
         let done = Arc::new(Pending::new(Vec::new(), None));
         for i in 0..8192 {
-            map.insert(shared_key(&format!("{i:032x}")), done.clone());
+            map.insert(i.to_string(), done.clone());
         }
         assert!(stalled_jobs(&map, false).is_none());
         assert!(stalled_jobs(&map, true).unwrap().is_empty());
@@ -4575,22 +4258,6 @@ mod tests {
             });
         }
         assert_eq!(attempts, [30, 31]);
-    }
-
-    #[test]
-    fn pending_pipeline_keeps_a_compact_result_even_on_failure() {
-        let p = Arc::new(Pending::new(Vec::new(), None));
-        let pointer_slot = size_of::<OnceLock<Option<&HostPipeline>>>();
-        assert_eq!(std::mem::size_of_val(&p.made), pointer_slot);
-        assert!(p.made.get().is_none());
-        assert!(peek(&p).is_none());
-        p.queue_state.store(MAKING, Ordering::Relaxed);
-        p.asked.store(7, Ordering::Relaxed);
-        assert!(p.made.set(None).is_ok());
-        assert!(ready(&p).is_none());
-        assert!(peek(&p).is_none());
-        assert!(matches!(p.made.get(), Some(None)));
-        assert_eq!(p.pending_state(), None);
     }
 
     #[test]
@@ -4764,7 +4431,6 @@ mod tests {
             translated: OnceLock::new(),
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
-            shadow: false,
         })
     }
 
@@ -4794,83 +4460,14 @@ mod tests {
     }
 
     #[test]
-    fn protected_mesh_consumes_its_reservation_in_either_order() {
-        for early in [0, 6, CUT_RESERVED] {
-            let budget = CutBudget::new();
-            assert!(!budget.admit(0));
-            for _ in 0..early {
-                assert!(budget.admit(CUT_LIMIT));
-            }
-            for _ in CUT_RESERVED..CUT_LIMIT {
-                assert!(budget.admit(CUT_LIMIT - CUT_RESERVED));
-            }
-            assert!(!budget.admit(CUT_LIMIT - CUT_RESERVED));
-            for _ in early..CUT_RESERVED {
-                assert!(budget.admit(CUT_LIMIT));
-            }
-            assert!(!budget.admit(CUT_LIMIT));
-            assert_eq!(budget.total(), CUT_LIMIT);
-        }
-        let all = CutBudget::new();
-        for _ in 0..CUT_LIMIT {
-            assert!(all.admit(CUT_LIMIT));
-        }
-        assert!(!all.admit(CUT_LIMIT));
-    }
-
-    #[test]
-    fn first_use_predictions_require_exact_state() {
-        let traffic = [("mesh", "4f1f30b048242939"), ("pixel", "171f155a693d41b6")];
-        let traffic_key = |key: &str| key == "f3be70d1de888a30b63cb76b88c0dd31";
-        assert_eq!(cut_limit(traffic.into_iter(), || false, traffic_key), CUT_LIMIT - CUT_RESERVED);
-        assert_eq!(cut_limit(traffic.into_iter(), || false, |_| false), 0);
-        assert_eq!(cut_limit([traffic[0]].into_iter(), || false, traffic_key), 0);
-        let third = [("mesh", "2f1ee626aa9309a9"), ("pixel", "accdc6ffa5130fa5")];
-        let third_key = |key: &str| key == "028ab13d1892c083495ceeac5aacdca6";
-        assert_eq!(cut_limit(third.into_iter(), || false, third_key), CUT_LIMIT - CUT_RESERVED);
-        assert_eq!(cut_limit(third.into_iter(), || false, |_| false), 0);
-        let mesh = ("mesh", "75ca820c7d95b359");
-        let pair = [("mesh", "8a621a22094767f3"), ("pixel", "db07933e964ee6d6")];
-        let single = |key: &str| key == "5f946e0e609d4add9440d3e58f2858b5";
-        let material = |key: &str| key == "0ff34c464f85f7b0f03adf107ec6ea14";
-        assert_eq!(cut_limit([mesh].into_iter(), || true, single), CUT_LIMIT - CUT_RESERVED);
-        assert_eq!(cut_limit([mesh].into_iter(), || false, single), 0);
-        assert_eq!(cut_limit([mesh].into_iter(), || true, material), 0);
-        assert_eq!(cut_limit(pair.into_iter(), || false, material), CUT_LIMIT - CUT_RESERVED);
-        assert_eq!(cut_limit(pair.into_iter(), || false, single), 0);
-        assert_eq!(cut_limit([mesh, pair[1]].into_iter(), || true, |_| panic!()), 0);
-    }
-
-    #[test]
-    fn early_protected_records_leave_the_shared_slots_available() {
-        use super::super::created::{Record, replay_record};
-        let record = |hash| {
-            let mut r = Record::new(true);
-            r.shader(&test_shader("mesh", hash));
-            r
-        };
-        let protected = record("308fb94acd6bff45");
-        let ordinary = record("87558b78c7580ac2");
-        // Six protected entries arrived before the shared cutoff in a street scene.
-        let mut list: Vec<_> = (0..6).map(|_| replay_record(&protected))
-            .chain((0..57).map(|_| replay_record(&ordinary)))
-            .chain((0..3).map(|_| replay_record(&protected)))
-            .collect();
-        select_lazy(&mut list, None, &HashSet::new(), true);
-        assert_eq!(list.len(), CUT_LIMIT);
-        assert_eq!(list.iter().filter(|r| r.shaders[0].1 == "87558b78c7580ac2").count(), 56);
-    }
-
-
-    #[test]
     fn transition_stages_require_the_exact_material_or_zero_target_mesh() {
         let mesh = ("mesh", "308fb94acd6bff45");
         let other = ("mesh", "87558b78c7580ac2");
         let vertex = ("vertex", "0260409b066ffdbe");
         let pixel = ("pixel", "cf9264a021fd83a4");
-        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true, |_| false) > 0;
+        let matches = |stages: &[(&str, &str)]| cut_limit(stages.iter().copied(), || true) > 0;
         assert!(matches(&[mesh]) && matches(&[other]));
-        assert_eq!(cut_limit([mesh].into_iter(), || false, |_| false), 0);
+        assert_eq!(cut_limit([mesh].into_iter(), || false), 0);
         assert!(!matches(&[("vertex", mesh.1)]));
         assert!(!matches(&[mesh, pixel]));
         assert!(matches(&[vertex, pixel]) && matches(&[pixel, vertex]));
@@ -4885,13 +4482,7 @@ mod tests {
             vec![test_shader("mesh", "308fb94acd6bff45")],
             Some(Arc::new(GraphicsState::default())),
         ));
-        let count = CutBudget::new();
-        for _ in 1..CUT_RESERVED {
-            assert!(count.admit(CUT_LIMIT));
-        }
-        for _ in CUT_RESERVED..CUT_LIMIT {
-            assert!(count.admit(CUT_LIMIT - CUT_RESERVED));
-        }
+        let count = AtomicUsize::new(CUT_LIMIT - 1);
         let p = mesh();
         assert_eq!(p.preload_tier(), TIER_NO_DEPTH_SHADOW);
         assert!(!preload_on_creation(true, false, p.preload_tier()));
@@ -4903,17 +4494,17 @@ mod tests {
         assert_ne!(other.preload_tier(), TIER_PREDICTED);
         mark_prediction(&p, true, true, false, &count);
         mark_prediction(&p, true, true, false, &count);
-        assert_eq!(count.total(), CUT_LIMIT);
+        assert_eq!(count.load(Ordering::Relaxed), CUT_LIMIT);
         assert_eq!(p.preload_tier(), TIER_PREDICTED);
         assert!(preload_on_creation(true, false, p.preload_tier()));
         let excess = mesh();
         mark_prediction(&excess, true, true, false, &count);
         assert_ne!(excess.preload_tier(), TIER_PREDICTED);
         let quad = Pending::quad_of(&p);
-        mark_prediction(&quad, true, true, true, &CutBudget::new());
+        mark_prediction(&quad, true, true, true, &AtomicUsize::new(0));
         assert_eq!(quad.preload_tier(), TIER_NONE);
         p.mark_preload_drawn();
-        mark_prediction(&p, true, true, true, &CutBudget::new());
+        mark_prediction(&p, true, true, true, &AtomicUsize::new(0));
         assert_eq!(p.preload_tier(), TIER_DRAWN);
     }
 
@@ -4940,7 +4531,7 @@ mod tests {
     #[test]
     fn refused_sibling_remains_requestable_without_claiming_a_warm_blob() {
         let p = Arc::new(Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None));
-        mark_prediction(&p, true, false, true, &CutBudget::new());
+        mark_prediction(&p, true, false, true, &AtomicUsize::new(0));
         let mut queue = Queue::new();
         assert_eq!(queue.push(&p, QUEUED), Some(true));
         assert_eq!(queue.preload_other.len(), 1);
@@ -4953,51 +4544,6 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(0).unwrap(), &p));
         assert!(!p.release_unasked(false));
         assert_eq!(p.queue_state.load(Ordering::Relaxed), MAKING);
-    }
-
-    #[test]
-    fn full_quad_replay_limits_a_new_target_to_known_pipelines() {
-        let g = Arc::new(GraphicsState::default());
-        let base = |hash| Pending::new(vec![test_shader("vertex", hash)], Some(g.clone()));
-        let earlier = base("0000000000000001");
-        let later = base("0000000000000002");
-        let mut replay = QuadReplay::default();
-        let empty = HashSet::new();
-        assert!(!replay.select(&earlier, &empty, true));
-
-        // A late record selects the target, but only its own variant is known.
-        let recorded = [("vertex", later.shaders[0].hash.clone())];
-        replay.note(&recorded, &later, &HashSet::from([later.key().to_owned()]));
-        assert!(replay.select(&later, &empty, false));
-        assert!(!replay.select(&earlier, &empty, false));
-        assert!(replay.select(&earlier, &HashSet::from([earlier.key().to_owned()]), false));
-        assert!(replay.select(&earlier, &HashSet::from([quad_key(earlier.key())]), false));
-        assert!(replay.select(&earlier, &empty, true));
-
-        let mut other = GraphicsState::default();
-        other.targets.NumRenderTargets = 1;
-        let unrelated = Pending::new(earlier.shaders.clone(), Some(Arc::new(other)));
-        assert!(!replay.select(&unrelated, &HashSet::from([unrelated.key().to_owned()]), true));
-    }
-
-    #[test]
-    fn full_quad_replay_keeps_blocking_work_and_resolved_stage_aliases() {
-        let g = Arc::new(GraphicsState::default());
-        let mut replay = QuadReplay::default();
-        let empty = HashSet::new();
-        let hash = "0000000000000003";
-        let p = Pending::new(vec![test_shader("vertex", hash)], Some(g.clone()));
-        let recorded = [("mesh", hash.to_owned())];
-        let key = listed_quad_key(&recorded, &p).into_owned();
-        assert_ne!(key, p.key());
-        replay.note(&recorded, &p, &HashSet::from([key]));
-        assert!(replay.select(&p, &empty, false));
-
-        let bake = Pending::new(vec![test_shader("pixel", crate::draw::BAKE_PIXEL_SHADERS[0])], Some(g.clone()));
-        let mut cull = test_shader("mesh", "0000000000000004");
-        Arc::get_mut(&mut cull).unwrap().cull = true;
-        assert!(replay.select(&bake, &empty, false));
-        assert!(replay.select(&Pending::new(vec![cull], Some(g)), &empty, false));
     }
 
     #[test]
@@ -5048,14 +4594,6 @@ mod tests {
     }
 
     #[test]
-    fn shared_keys_keep_all_digits_including_leading_zeroes() {
-        let first = "0000000000000000000000000000000a";
-        let second = "0000000000000000000000000000000b";
-        assert_eq!(&shared_key(first), first.as_bytes());
-        assert_ne!(shared_key(first), shared_key(second));
-    }
-
-    #[test]
     fn independently_reconstructed_graphics_share_base_and_quad() {
         let build = || shared(Pending::new(
             vec![test_shader("vertex", "39091efc022798de")],
@@ -5067,18 +4605,7 @@ mod tests {
         assert!(Arc::ptr_eq(&prior, &live));
         assert_eq!(live.preload_tier(), TIER_DRAWN);
         let variant = shared(Pending::quad_of(&prior));
-        assert!(!Arc::ptr_eq(&prior, &variant));
         assert!(Arc::ptr_eq(&variant, &shared(Pending::quad_of(&live))));
-    }
-
-    #[test]
-    fn quad_history_matches_persisted_keys_across_the_stack_boundary() {
-        for base in ["", "short", "0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef0"] {
-            let expected = blake3::hash(format!("{base} quad mask").as_bytes()).to_hex()[..32].to_owned();
-            assert_eq!(quad_key(base), expected);
-            let drawn = HashSet::from([expected]);
-            assert_eq!(drawn_history(base, &drawn, &HashSet::new()), (true, true));
-        }
     }
 
     #[test]
@@ -5381,41 +4908,6 @@ mod tests {
     }
 
     #[test]
-    fn offline_preparation_uses_more_workers_than_a_run() {
-        assert_eq!(offline_workers_for(16, Some(16), false), 4);
-        assert_eq!(offline_workers_for(16, Some(31), false), 14);
-        assert_eq!(offline_workers_for(12, Some(31), false), 10);
-        assert_eq!(offline_workers_for(32, Some(63), false), 20);
-        assert_eq!(offline_workers_for(32, Some(128), true), 8);
-        assert_eq!(offline_workers_for(2, Some(8), false), 2);
-        // The caps of a run stay as they were.
-        assert_eq!(hold_workers_for(16, Some(31)), 8);
-    }
-
-    #[test]
-    fn recorded_pixels_union_both_histories_and_deduplicate_shared_programs() {
-        use super::super::created::{Record, replay_record};
-        let record = |vertex: &str, pixel: Option<&str>| {
-            let mut item = Record::new(true);
-            item.shader(&test_shader("vertex", vertex));
-            if let Some(hash) = pixel {
-                item.shader(&test_shader("pixel", hash));
-            }
-            replay_record(&item)
-        };
-        let a = "abcd000000000001";
-        let b = "abcd000000000002";
-        let c = "abcd000000000003";
-        let list = vec![
-            record(a, Some(a)), record(b, Some(a)), record(c, Some(b)),
-            record(c, Some(c)), record(c, None),
-        ];
-        let drawn = HashSet::from([quad_key(&list[2].key()), list[3].key()]);
-        let quads = HashSet::from([list[0].key(), list[1].key(), list[4].key()]);
-        assert_eq!(super::super::recorded_pixels(list, &drawn, &quads), HashSet::from([a.into(), b.into()]));
-    }
-
-    #[test]
     fn worker_counts_scale_with_cpu_and_ram() {
         // 16 GB PCs cap at 4 workers even on high-core CPUs.
         assert_eq!(default_workers_for(16, Some(15)), 4);
@@ -5685,89 +5177,5 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
-    }
-    fn pagefile(drive: &str, size_gib: u64, max_gib: u64) -> PageFile {
-        PageFile { drive: Some(drive.to_owned()), size: size_gib * GIB, max: max_gib * GIB }
-    }
-
-    /// One `SYSTEM_PAGEFILE_INFORMATION_EX` entry (x64), its name stored
-    /// after the fixed part as the kernel does; sizes in pages.
-    fn pagefile_entry(buf: &mut Vec<u8>, base: usize, name: &str, size_pages: u32, max_pages: u32, last: bool) {
-        let at = buf.len();
-        let wide: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let entry_len = 40 + wide.len().next_multiple_of(8);
-        buf.resize(at + entry_len, 0);
-        buf[at..at + 4].copy_from_slice(&(if last { 0 } else { entry_len as u32 }).to_le_bytes());
-        buf[at + 4..at + 8].copy_from_slice(&size_pages.to_le_bytes());
-        buf[at + 16..at + 18].copy_from_slice(&(wide.len() as u16).to_le_bytes());
-        buf[at + 24..at + 32].copy_from_slice(&((base + at + 40) as u64).to_le_bytes());
-        buf[at + 32..at + 36].copy_from_slice(&size_pages.to_le_bytes());
-        buf[at + 36..at + 40].copy_from_slice(&max_pages.to_le_bytes());
-        buf[at + 40..at + 40 + wide.len()].copy_from_slice(&wide);
-    }
-
-    #[test]
-    fn pagefile_information_is_read_with_its_drive_and_sizes() {
-        // Two paging files, as Windows reports a System Managed one on C:
-        // (16 GiB now, up to 48 GiB) beside a fixed 2 GiB one on D:.
-        let base = 0x1000_0000usize;
-        let mut buf = Vec::new();
-        pagefile_entry(&mut buf, base, r"\??\C:\pagefile.sys", 4_151_808, 12_582_912, false);
-        pagefile_entry(&mut buf, base, r"\??\D:\pagefile.sys", 524_288, 524_288, true);
-        let files = parse_pagefiles(&buf, base);
-        assert_eq!(
-            files,
-            vec![
-                PageFile { drive: Some(r"C:\".into()), size: 4_151_808 * PAGE_BYTES, max: 48 * GIB },
-                PageFile { drive: Some(r"D:\".into()), size: 2 * GIB, max: 2 * GIB },
-            ]
-        );
-        // A name pointer outside the buffer leaves the drive unknown.
-        assert_eq!(parse_pagefiles(&buf, base + 0x10_0000)[0].drive, None);
-        assert!(parse_pagefiles(&buf[..20], base).is_empty());
-    }
-
-    #[test]
-    fn paging_file_growth_counts_up_to_the_drive_reserve() {
-        let free = |gib: u64| move |_: &str| Some(gib * GIB);
-        // #1657: 4 GiB System Managed file, up to 48 GiB, lots of disk.
-        assert_eq!(growth_room(&[pagefile(r"C:\", 4, 48)], free(1000)), 44 * GIB);
-        // Growth stops at the reserve, and below it adds nothing.
-        assert_eq!(growth_room(&[pagefile(r"C:\", 16, 48)], free(36)), 26 * GIB);
-        assert_eq!(growth_room(&[pagefile(r"C:\", 16, 48)], free(9)), 0);
-        // A fixed size, or a drive we can't measure, keeps the old figure.
-        assert_eq!(growth_room(&[pagefile(r"C:\", 16, 16)], free(1000)), 0);
-        assert_eq!(growth_room(&[pagefile(r"C:\", 4, 48)], |_: &str| None), 0);
-        assert_eq!(growth_room(&[PageFile { drive: None, size: 0, max: 48 * GIB }], free(1000)), 0);
-        // Files on one drive share its free space; drives add up.
-        let files = [pagefile(r"C:\", 4, 20), pagefile(r"c:\", 4, 20), pagefile(r"D:\", 2, 6)];
-        let room = growth_room(&files, |d: &str| Some(if d.starts_with(['C', 'c']) { 30 * GIB } else { 100 * GIB }));
-        assert_eq!(room, 20 * GIB + 4 * GIB);
-    }
-
-    #[test]
-    fn growable_paging_file_keeps_bulk_compile_unthrottled_but_ram_still_limits_it() {
-        // #1657: 1.1 GiB commit left on a 4 GiB System Managed file, 10 GiB of
-        // RAM free. Without the growth the queue drops to two workers.
-        let mut m = memory_status().expect("this PC's memory status");
-        (m.ull_avail_page_file, m.ull_avail_phys) = (GIB + GIB / 10, 10 * GIB);
-        let slots = |m: &MemoryStatusEx, growth: u64| {
-            let (commit, phys) = compile_headroom_for(m, growth);
-            effective_compile_slots(8, Some(commit.min(phys)))
-        };
-        assert_eq!(slots(&m, 0), THROTTLED_WORKERS);
-        let grow = growth_room(&[pagefile(r"C:\", 4, 48)], |_: &str| Some(1000 * GIB));
-        assert_eq!(slots(&m, grow), 8);
-        // The worker queue itself keeps compiling on that sample, and parks without the growth.
-        let bulk = |growth: u64| {
-            let mut queue = Queue::new();
-            assert_eq!(queue.push(&Arc::new(Pending::new(Vec::new(), None)), QUEUED), Some(true));
-            queue.pause_for_memory(2, || Some(compile_headroom_for(&m, growth)))
-        };
-        assert!(bulk(0));
-        assert!(!bulk(grow));
-        // Free RAM is still the tighter limit when it runs out (#239, #244).
-        m.ull_avail_phys = GIB / 2;
-        assert_eq!(slots(&m, grow), 1);
     }
 }

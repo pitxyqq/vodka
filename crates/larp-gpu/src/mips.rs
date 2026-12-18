@@ -374,8 +374,8 @@ struct Change {
     /// allocation can retain one outstanding unit until publication.
     open: u32,
     issued: bool,
-    /// One mask per slice, with a bit set for each detiled mip level.
-    done: PieceMasks,
+    /// The new levels' pieces detiled from its buffers, (level, slice).
+    done: BTreeSet<(u32, u32)>,
     /// The name of its texture, if the handle's content has one.
     name: Option<Name>,
     /// Its texture was found in the store ([`Store::find`]): the change is
@@ -491,32 +491,17 @@ fn class_of(len: usize) -> Option<(usize, usize)> {
 /// Blocks given back, by class (their addresses), and their bytes.
 struct Pool {
     free: [Vec<usize>; POOL_CLASSES],
-    /// Prefix that has stayed free throughout the current sampling window.
-    /// A take pops from the end. Returns never extend this prefix.
-    untouched: [usize; POOL_CLASSES],
-    /// Prefix that also survived the previous window, before any takes
-    /// this window. Only the intersection of both prefixes can be freed.
-    idle: [usize; POOL_CLASSES],
-    ticks_left: u8,
     bytes: usize,
 }
 
 impl Pool {
     const fn new() -> Pool {
-        Pool {
-            free: [const { Vec::new() }; POOL_CLASSES],
-            untouched: [0; POOL_CLASSES],
-            idle: [0; POOL_CLASSES],
-            ticks_left: 0,
-            bytes: 0,
-        }
+        Pool { free: [const { Vec::new() }; POOL_CLASSES], bytes: 0 }
     }
 
     /// A block of `class` given back before.
     fn take(&mut self, class: usize, cap: usize) -> Option<usize> {
-        let free = self.free.get_mut(class)?;
-        let at = free.pop()?;
-        self.untouched[class] = self.untouched[class].min(free.len());
+        let at = self.free.get_mut(class)?.pop()?;
         self.bytes -= cap;
         Some(at)
     }
@@ -532,68 +517,9 @@ impl Pool {
         self.bytes += cap;
         true
     }
-
-    fn retire_idle(&mut self, retired: &mut [usize]) -> Option<(usize, usize)> {
-        // Allow three pressure ticks for a burst to recur. The first tick
-        // only records the free lists. A busy pool skips the tick entirely.
-        if self.ticks_left == 0 {
-            self.idle = self.untouched;
-            self.untouched = self.free.each_ref().map(Vec::len);
-            self.ticks_left = 3;
-        }
-        self.ticks_left -= 1;
-        for i in (0..POOL_CLASSES).rev() {
-            let available = self.idle[i].min(self.untouched[i]);
-            if available == 0 {
-                continue;
-            }
-            let cap = 1usize << (POOL_MIN_SHIFT as usize + i);
-            let limit = ((16 << 20) / cap).max(1);
-            let count = available.min(retired.len()).min(limit);
-            retired[..count].copy_from_slice(&self.free[i][..count]);
-            self.free[i].drain(..count);
-            self.idle[i] -= count;
-            self.untouched[i] -= count;
-            self.bytes -= count * cap;
-            return Some((count, cap));
-        }
-        None
-    }
 }
 
 static POOL: Mutex<Pool> = Mutex::new(Pool::new());
-
-/// Under host RAM pressure, retire idle read blocks from the largest
-/// eligible class. Bound work on the present thread to 64 frees and
-/// 16 MiB per tick, or one block if that block alone exceeds 16 MiB.
-pub(crate) fn trim_read_pool() {
-    trim_read_pool_in(&POOL, |at, cap| {
-        let layout =
-            std::alloc::Layout::from_size_align(cap, MEMORY_ALIGN).expect("a class's layout");
-        // SAFETY: for_read allocated this class with exactly this layout.
-        // Only the last Memory owner returns it, and it is out of POOL now.
-        unsafe { std::alloc::dealloc(at as *mut u8, layout) };
-    });
-}
-
-fn trim_read_pool_in(pool: &Mutex<Pool>, mut release: impl FnMut(usize, usize)) {
-    let mut retired = [0; 64];
-    let (count, cap) = {
-        let mut pool = match pool.try_lock() {
-            Ok(pool) => pool,
-            Err(std::sync::TryLockError::WouldBlock) => return,
-            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        };
-        let Some(batch) = pool.retire_idle(&mut retired) else {
-            return;
-        };
-        batch
-    };
-    for &at in &retired[..count] {
-        release(at, cap);
-    }
-}
-
 /// Buffers given a block from the pool, and given one of their own
 /// (diagnostics).
 static POOL_HITS: AtomicU64 = AtomicU64::new(0);
@@ -891,7 +817,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         hosted,
         open: 0,
         issued: false,
-        done: PieceMasks::new(),
+        done: BTreeSet::new(),
         name,
         found,
         found_hashes,
@@ -1032,44 +958,11 @@ fn read_levels(r: &Record, c: &Change, shape: &Shape, offset: u64, len: usize) -
     c.new
 }
 
-// Layouts have at most 16 mip levels. Keep a mask of completed title
-// levels per slice, with up to four slices inline. A volume uses slice 0.
-type PieceMasks = smallvec::SmallVec<[u16; 4]>;
-
-fn mark_pieces(done: &mut PieceMasks, pieces: impl IntoIterator<Item = (u32, u32)>) {
-    for (level, slice) in pieces {
-        let Some(bit) = 1u16.checked_shl(level) else {
-            continue;
-        };
-        let slice = slice as usize;
-        if slice >= done.len() {
-            done.resize(slice + 1, 0);
-        }
-        done[slice] |= bit;
-    }
-}
-
-// The title can request a range extending past the layout. In particular,
-// an exclusive end of 16 must include the top bit without wrapping to 0.
-fn level_mask((start, end): (u32, u32)) -> u16 {
-    let from = |level| u16::MAX.checked_shl(level).unwrap_or(0);
-    from(start) & !from(end)
-}
-
-fn missing_in_range(done: &[u16], levels: (u32, u32), slices: u32) -> usize {
-    let mask = level_mask(levels);
-    let expected = levels.1.saturating_sub(levels.0) as usize * slices as usize;
-    let present: usize = done
-        .iter()
-        .take(slices as usize)
-        .map(|bits| (bits & mask).count_ones() as usize)
-        .sum();
-    expected - present
-}
-
 fn record_pieces(c: &mut Change, new: (u32, u32), slices: u32, pieces: Vec<(u32, u32)>) {
-    mark_pieces(&mut c.done, pieces);
-    if new.1 > c.new.1 && missing_in_range(&c.done, new, slices) == 0 {
+    c.done.extend(pieces);
+    if new.1 > c.new.1 && (new.0..new.1).all(|level| {
+        (0..slices).all(|slice| c.done.contains(&(level, slice)))
+    }) {
         c.new = new;
     }
 }
@@ -2379,8 +2272,7 @@ fn advance_until(
                 && shown.is_none_or(|base| base > c.new.1);
             // A widened recovery read can supply extra retained pieces
             // while failing to detile any of the requested new levels.
-            let requested = level_mask(c.new);
-            let no_new = !drop_only && !c.done.iter().any(|bits| bits & requested != 0);
+            let no_new = !drop_only && !c.done.iter().any(|&(level, _)| (c.new.0..c.new.1).contains(&level));
             if gap || (drop_only && shown == Some(c.first)) || no_new {
                 r.changes.pop_front();
                 continue;
@@ -2413,11 +2305,14 @@ fn advance_until(
     None
 }
 
-fn missing_pieces(shape: &Shape, new: (u32, u32), done: &[u16]) -> usize {
+fn missing_pieces(shape: &Shape, new: (u32, u32), done: &BTreeSet<(u32, u32)>) -> usize {
     let layout = shape.layout();
     let volume = layout.desc.dimension == larp_formats::texture::Dimension::Tex3d;
     let slices = if volume { 1 } else { layout.slices };
-    missing_in_range(done, (new.0, new.1.min(layout.desc.mips)), slices)
+    (new.0..new.1.min(layout.desc.mips))
+        .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
+        .filter(|p| !done.contains(p))
+        .count()
 }
 
 fn retained_levels(first: u32, end: u32, new: (u32, u32)) -> std::iter::Peekable<impl Iterator<Item = u32>> {
@@ -2762,13 +2657,7 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        // Over the target, stop dropping kept textures at a floor: dropping
-        // every kept mip makes the streamer load the same near textures
-        // again on the next look (visible as interior texture pop-in and
-        // shimmer). The floor is at most half the kept limit, so the trim
-        // can always free memory. (Adapted from skuza-oss/vodka #516.)
-        let floor = over_budget_floor(kept_floor(self.limit), self.limit);
-        while free < asked && self.kept_bytes > floor {
+        while free < asked {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -2825,45 +2714,8 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
-/// On a tight-budget card (a target under 8 GiB, e.g. an 8 GB card) the
-/// retained cache is capped at 64 MiB instead, so active textures and ray
-/// tracing keep the residency: an evicted texture re-streams, a paged-out
-/// frame does not recover. (Adapted from skuza-oss/vodka #547.)
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| {
-        if target < (8 << 30) {
-            64 << 20
-        } else {
-            (target / 24).clamp(128 << 20, 512 << 20)
-        }
-    })
-}
-
-/// `LARP_KEPT_FLOOR_MB=<n>`: kept mip textures retained even while over
-/// the card's target. Unset on a tight limit (64 MiB, [`kept_limit`]) the
-/// floor is half of it (32 MiB); elsewhere it is off unless set. Set `0`
-/// to turn the retention off altogether.
-/// (Adapted from skuza-oss/vodka #516.)
-fn kept_floor(limit: u64) -> u64 {
-    static FLOOR: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let asked = *FLOOR.get_or_init(|| parse_kept_floor(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref()));
-    match asked {
-        Some(bytes) => bytes,
-        None if limit <= (128 << 20) => limit / 2,
-        None => 0,
-    }
-}
-
-/// [`kept_floor`]'s parse: MiB in, bytes out, capped at 1 TiB of retention
-/// so a typo cannot ask for the whole card; `None` when unset or unreadable.
-fn parse_kept_floor(value: Option<&str>) -> Option<u64> {
-    value.and_then(|v| v.trim().parse::<u64>().ok()).map(|mb| mb.min(1 << 20) << 20)
-}
-
-/// The floor the over-budget trim stops at: the asked floor, but at most
-/// half the kept limit, so the trim can always free memory.
-fn over_budget_floor(floor: u64, limit: u64) -> u64 {
-    floor.min(limit / 2)
+    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -5122,7 +4974,7 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, over_budget_floor, parse_kept_floor, try_trim};
+    use super::{AtomicU64, CompactionMode, Mips, Relaxed, RwLock, compaction_mode, compaction_pressure, kept_limit, try_trim};
     use crate::cardmem::{Figures, compaction_threshold_for};
 
     #[test]
@@ -5199,35 +5051,11 @@ mod kept_limit_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 64 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 64 << 20);
-        assert_eq!(kept_limit(9600 << 20, None), 400 << 20);
+        assert_eq!(kept_limit(0, None), 128 << 20);
+        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
-    }
-
-    #[test]
-    fn kept_floor_is_off_by_default_and_parsed_in_mib() {
-        assert_eq!(parse_kept_floor(None), None);
-        assert_eq!(parse_kept_floor(Some("")), None);
-        assert_eq!(parse_kept_floor(Some("abc")), None);
-        assert_eq!(parse_kept_floor(Some(" 384 ")), Some(384 << 20));
-        assert_eq!(parse_kept_floor(Some("0")), Some(0));
-        assert_eq!(parse_kept_floor(Some(&u64::MAX.to_string())), Some((1 << 20) << 20));
-    }
-
-    #[test]
-    fn over_budget_floor_always_leaves_the_trim_room() {
-        // Small limits (cards under ~9 GB, or a low LARP_KEPT_MIPS_MB): the
-        // trim can still drop down to half the limit.
-        assert_eq!(over_budget_floor(384 << 20, 128 << 20), 64 << 20);
-        assert_eq!(over_budget_floor(384 << 20, 384 << 20), 192 << 20);
-        // Large limits: the asked floor holds.
-        assert_eq!(over_budget_floor(128 << 20, 512 << 20), 128 << 20);
-        // Off, or nothing kept: the trim drops everything, as before.
-        assert_eq!(over_budget_floor(0, 512 << 20), 0);
-        assert_eq!(over_budget_floor(384 << 20, 0), 0);
     }
 }
 
@@ -5264,88 +5092,6 @@ mod read_pool_tests {
         assert!(pool.give(15, big, 0x20_0000));
         assert!(!pool.give(0, 4096, 0x3000));
         assert_eq!(pool.bytes, POOL_BYTES);
-    }
-
-    #[test]
-    fn pressure_keeps_checked_out_and_recently_reused_blocks() {
-        let pool = std::sync::Mutex::new(Pool::new());
-        let (class, cap) = class_of(8192).unwrap();
-        for at in 1..=4 {
-            assert!(pool.lock().unwrap().give(class, cap, at));
-        }
-        super::trim_read_pool_in(&pool, |_, _| panic!("first sample"));
-        {
-            let mut p = pool.lock().unwrap();
-            assert_eq!(p.take(class, cap), Some(4));
-            assert_eq!(p.take(class, cap), Some(3));
-            assert!(p.give(class, cap, 3));
-            assert!(p.give(class, cap, 5));
-            super::trim_read_pool_in(&pool, |_, _| panic!("pool busy"));
-        }
-        for _ in 0..2 {
-            super::trim_read_pool_in(&pool, |_, _| panic!("too early"));
-        }
-        let mut released = Vec::new();
-        super::trim_read_pool_in(&pool, |at, size| {
-            assert_eq!(pool.try_lock().unwrap().bytes, 2 * cap);
-            released.push((at, size));
-        });
-        assert_eq!(released, [(1, cap), (2, cap)]);
-        let mut p = pool.lock().unwrap();
-        assert_eq!(p.take(class, cap), Some(5));
-        assert_eq!(p.take(class, cap), Some(3));
-        assert_eq!(p.bytes, 0);
-    }
-
-    #[test]
-    fn pressure_keeps_a_burst_that_recurs_every_third_tick() {
-        let pool = std::sync::Mutex::new(Pool::new());
-        assert!(pool.lock().unwrap().give(0, 4096, 1));
-        for tick in 1..=12 {
-            if tick % 3 == 0 {
-                let mut p = pool.lock().unwrap();
-                assert_eq!(p.take(0, 4096), Some(1));
-                assert!(p.give(0, 4096, 1));
-            }
-            super::trim_read_pool_in(&pool, |_, _| panic!("reused block"));
-        }
-    }
-
-    #[test]
-    fn pressure_bounds_frees_and_reopens_space_for_other_classes() {
-        let pool = std::sync::Mutex::new(Pool::new());
-        let mut p = pool.lock().unwrap();
-        for at in 1..=128 {
-            assert!(p.give(0, 4096, at));
-        }
-        for at in 513..=516 {
-            assert!(p.give(11, 8 << 20, at));
-        }
-        assert!(p.give(14, 64 << 20, 517));
-        assert!(!p.give(13, 32 << 20, 518));
-        drop(p);
-
-        for (blocks, cap) in [
-            (0, 0),
-            (0, 0),
-            (0, 0),
-            (1, 64 << 20),
-            (2, 8 << 20),
-            (2, 8 << 20),
-            (64, 4096),
-            (64, 4096),
-            (0, 0),
-        ] {
-            let mut count = 0;
-            super::trim_read_pool_in(&pool, |_, size| {
-                assert_eq!(size, cap);
-                count += 1;
-            });
-            assert_eq!(count, blocks);
-        }
-        let mut p = pool.lock().unwrap();
-        assert_eq!(p.bytes, 0);
-        assert!(p.give(13, 32 << 20, 518));
     }
 
     /// A buffer's bytes outlive the map's reference while a request holds

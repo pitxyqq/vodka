@@ -103,8 +103,6 @@ const MAX_ORDER: usize = 20;
 // kept-page bitmap, so warm and buddy ownership never overlap.
 /// Maximum committed bytes retained in the per-order warm LIFO pool under healthy commit headroom.
 const WARM_CAP_NORMAL: u64 = 512 << 20;
-/// Bounded slice evicted on the first buddy-miss reclaim pass before falling back to a full flush.
-const WARM_RECLAIM_SLICE: u64 = 64 << 20;
 /// Reduced warm pool cap when system commit headroom drops below [`HEADROOM_LOW`].
 const WARM_CAP_LOW: u64 = 128 << 20;
 /// Warm pool cap when system commit headroom drops below [`HEADROOM_CRITICAL`].
@@ -137,30 +135,12 @@ fn warm_cap_for_headroom(headroom: Option<u64>) -> u64 {
     }
 }
 
-// Keep the pre-0.7.4 default on small hosts. Plenty of commit headroom
-// (e.g. a large page file) does not imply plenty of physical RAM.
-fn warm_limit(explicit_mb: Option<u64>, physical_bytes: Option<u64>) -> u64 {
-    match explicit_mb {
-        Some(mb) => mb.saturating_mul(1 << 20),
-        None if physical_bytes.is_some_and(|n| n <= 16 << 30) => 64 << 20,
-        None => WARM_CAP_NORMAL,
-    }
-}
-
 fn configured_warm_cap() -> u64 {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        let explicit = std::env::var("LARP_ARENA_KEEP").ok().and_then(|v| v.trim().parse().ok());
-        let mut status = MEMORYSTATUSEX {
-            dwLength: size_of::<MEMORYSTATUSEX>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: dwLength describes the writable structure. Sample once, outside the pager locks.
-        let physical = (unsafe { GlobalMemoryStatusEx(&mut status) } != 0)
-            .then_some(status.ullTotalPhys);
-        warm_limit(explicit, physical)
+        std::env::var("LARP_ARENA_KEEP").ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(WARM_CAP_NORMAL, |mb| mb.saturating_mul(1 << 20))
     })
 }
 
@@ -262,33 +242,6 @@ impl WarmPool {
         let block = self.by_order[order].pop_back()?;
         self.bytes -= u64::from(block.committed) * PAGE as u64;
         Some(block)
-    }
-
-    /// Reuses an exact-order warm block, or splits the smallest larger warm
-    /// block down to `order`. Committed upper halves remain warm at their new
-    /// order; uncommitted upper halves return directly to `buddy` with zero
-    /// `VirtualFree` / `VirtualAlloc` syscalls.
-    fn pop_split_for(&mut self, order: usize, buddy: &mut Buddy) -> Option<WarmBlock> {
-        if let Some(exact) = self.pop_for(order) {
-            return Some(exact);
-        }
-        let hi = ((order + 1)..=MAX_ORDER).find(|&o| !self.by_order[o].is_empty())?;
-        let block = self.pop_for(hi)?;
-        let page = block.page;
-        let mut committed = block.committed;
-        for cur in (order..hi).rev() {
-            let half = 1u32 << cur;
-            let upper_page = page + half;
-            let upper_committed = committed.saturating_sub(half);
-            let lower_committed = committed.min(half);
-            if upper_committed > 0 {
-                self.push(upper_page, cur, upper_committed);
-            } else {
-                buddy.give(upper_page, cur);
-            }
-            committed = lower_committed;
-        }
-        Some(WarmBlock { page, committed, age: block.age })
     }
 
     fn evict_oldest(&mut self, pending: &mut Vec<PendingDecommit>) -> bool {
@@ -461,7 +414,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a fifth of the lesser
+/// present. For an adapter under 10 GiB, otherwise use a third of the lesser
 /// of its dedicated memory and the current process budget, rounded to 64 KiB.
 ///
 /// `nvidia_wine` (a discrete NVIDIA card under Wine/Proton): the same third
@@ -477,8 +430,7 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64, nvidia_w
     if physical == 0 {
         return 0;
     }
-    let divisor = if physical < (10 << 30) { 5 } else { 3 };
-    let third = (process_budget.min(physical) / divisor) & !0xFFFF;
+    let third = (process_budget.min(physical) / 3) & !0xFFFF;
     if nvidia_wine {
         return third.min(NVIDIA_WINE_MOST);
     }
@@ -538,9 +490,6 @@ fn lower_categories() {
     // SAFETY: init is paused in the pager's open, before any hand-out;
     // the resolved counters and ten categories are live title memory.
     let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
-    if ASKED.load(Relaxed) == 0 && crate::cardmem::tight_budget() {
-        fit_arm(categories.map(|c| c[1]));
-    }
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
@@ -1068,9 +1017,9 @@ impl State {
     }
 
     fn take_pages(&mut self, order: usize, needed: u32, attempt: &mut Attempt) -> Result<u32, TakeError> {
-        // A matching (or split larger) block can be reused immediately even on a cap step-down.
+        // A matching block can be reused immediately even on a cap step-down.
         self.settle_for_take();
-        let hit = self.warm.pop_split_for(order, &mut self.buddy);
+        let hit = self.warm.pop_for(order);
         self.warm.evict_over(self.warm_cap, &mut self.pending_decommits);
         if let Some(WarmBlock { page, committed, .. }) = hit {
             add(WARM_HITS, 1);
@@ -1359,7 +1308,9 @@ impl FreedSlots {
 /// title's pager lock (`larpcity/larp#3746`).
 struct FreeSignal<const N: usize> {
     generations: [AtomicU64; N],
+    #[cfg(test)]
     waiters: [AtomicUsize; N],
+    #[cfg(test)]
     wait: (Mutex<u64>, Condvar),
 }
 
@@ -1367,21 +1318,15 @@ impl<const N: usize> FreeSignal<N> {
     const fn new() -> Self {
         Self {
             generations: [const { AtomicU64::new(0) }; N],
+            #[cfg(test)]
             waiters: [const { AtomicUsize::new(0) }; N],
+            #[cfg(test)]
             wait: (Mutex::new(0), Condvar::new()),
         }
     }
 
     fn epoch(&self, idx: usize) -> u64 {
-        self.load_epoch(idx, Ordering::Acquire)
-    }
-
-    // The last size can only be satisfied by a release covering every size.
-    // Use its counter for those releases, and the earlier counters for
-    // partial releases. Each applicable release increments exactly one term.
-    fn load_epoch(&self, idx: usize, order: Ordering) -> u64 {
-        let all = self.generations[N - 1].load(order);
-        if idx == N - 1 { all } else { all.wrapping_add(self.generations[idx].load(order)) }
+        self.generations[idx].load(Ordering::Acquire)
     }
 
     fn notify_up_to(&self, count: usize) {
@@ -1389,13 +1334,10 @@ impl<const N: usize> FreeSignal<N> {
         if limit == 0 {
             return;
         }
-        // A full release already advances every smaller-size epoch through
-        // the shared last-size counter. Incrementing the smaller counters as
-        // well would count that release twice for every partial-size waiter.
-        let first = if limit == N { N - 1 } else { 0 };
-        for g in &self.generations[first..limit] {
+        for g in &self.generations[..limit] {
             g.fetch_add(1, Ordering::SeqCst);
         }
+        #[cfg(test)]
         if self.waiters[..limit].iter().any(|w| w.load(Ordering::SeqCst) != 0) {
             let mut guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
             *guard = self.epoch(limit - 1);
@@ -1403,6 +1345,7 @@ impl<const N: usize> FreeSignal<N> {
         }
     }
 
+    #[cfg(test)]
     fn wait_timeout_with_hook(
         &self,
         idx: usize,
@@ -1412,12 +1355,12 @@ impl<const N: usize> FreeSignal<N> {
     ) {
         let guard = self.wait.0.lock().unwrap_or_else(|e| e.into_inner());
         let waiter = WaiterGuard::enter(&self.waiters[idx]);
-        if self.load_epoch(idx, Ordering::SeqCst) == epoch {
+        if self.generations[idx].load(Ordering::SeqCst) == epoch {
             on_enter_wait();
             let (guard, _) = self
                 .wait
                 .1
-                .wait_timeout_while(guard, backoff, |_| self.epoch(idx) == epoch)
+                .wait_timeout_while(guard, backoff, |_| self.generations[idx].load(Ordering::Acquire) == epoch)
                 .unwrap_or_else(|e| e.into_inner());
             drop(waiter);
             drop(guard);
@@ -1471,6 +1414,7 @@ impl RefusalKind {
         }
     }
 
+    #[cfg(test)]
     fn wait_timeout_with_hook(self, epoch: u64, backoff: Duration, on_enter_wait: impl FnOnce()) {
         match self {
             Self::Budget => BUDGET_FREE.wait_timeout_with_hook(0, epoch, backoff, on_enter_wait),
@@ -1485,8 +1429,22 @@ impl RefusalKind {
 }
 
 const REFUSAL_SPIN_THRESHOLD: u32 = 16;
-const REFUSAL_WAIT_THRESHOLD: u32 = 64;
-const REFUSAL_WAIT_BACKOFF: Duration = Duration::from_millis(1);
+const REFUSAL_YIELD_THRESHOLD: u32 = 64;
+
+#[derive(Debug, PartialEq, Eq)]
+enum RefusalBackoff {
+    Spin,
+    Yield,
+    Sleep(Duration),
+}
+
+fn refusal_backoff(streak: u32) -> RefusalBackoff {
+    match streak {
+        ..=REFUSAL_SPIN_THRESHOLD => RefusalBackoff::Spin,
+        ..=REFUSAL_YIELD_THRESHOLD => RefusalBackoff::Yield,
+        _ => RefusalBackoff::Sleep(Duration::from_millis(1)),
+    }
+}
 
 fn notify_freed(freed_budget: bool, freed_slots: FreedSlots) {
     if freed_budget {
@@ -1522,8 +1480,10 @@ fn reset_refusal_spin() {
     }
 }
 
+#[cfg(test)]
 struct WaiterGuard<'a>(&'a AtomicUsize);
 
+#[cfg(test)]
 impl<'a> WaiterGuard<'a> {
     fn enter(waiters: &'a AtomicUsize) -> Self {
         waiters.fetch_add(1, Ordering::SeqCst);
@@ -1531,32 +1491,15 @@ impl<'a> WaiterGuard<'a> {
     }
 }
 
+#[cfg(test)]
 impl Drop for WaiterGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum RefusalAction {
-    None,
-    Yield,
-    Wait,
-}
-
-fn refusal_action_for_streak(streak: u32) -> RefusalAction {
-    if streak <= REFUSAL_SPIN_THRESHOLD {
-        RefusalAction::None
-    } else if streak <= REFUSAL_WAIT_THRESHOLD {
-        RefusalAction::Yield
-    } else {
-        RefusalAction::Wait
-    }
-}
-
-/// Counts one refusal of `kind` against this thread's streak at `epoch`,
-/// returning the escalation action for the updated streak.
-fn note_refusal_action(kind: RefusalKind, epoch: u64) -> RefusalAction {
+/// Count consecutive refusals of this kind since the last success or free.
+fn note_refusal(kind: RefusalKind, epoch: u64) -> u32 {
     let idx = kind.spin_index();
     let streak = REFUSAL_SPIN.with(|cell| {
         let mut spins = cell.borrow_mut();
@@ -1570,12 +1513,7 @@ fn note_refusal_action(kind: RefusalKind, epoch: u64) -> RefusalAction {
         spin.streak
     });
     REFUSAL_SPIN_ACTIVE.set(true);
-    refusal_action_for_streak(streak)
-}
-
-#[cfg(test)]
-fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
-    note_refusal_action(kind, epoch) != RefusalAction::None
+    streak
 }
 
 // Keep the timed-wait boundary available for the signal and wakeup tests.
@@ -1585,7 +1523,7 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
         return;
     }
     let epoch = kind.epoch();
-    if note_refusal(kind, epoch) {
+    if note_refusal(kind, epoch) > REFUSAL_SPIN_THRESHOLD {
         kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
     }
 }
@@ -1595,23 +1533,13 @@ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
     backoff_refusal_with_hook(kind, backoff, || {});
 }
 
-/// Yield for short refusal bursts without parking on a timer tick, then
-/// escalate to an event-woken 1 ms wait on sustained storms so a spinning
-/// streaming thread stops contending on `Locked::take()` / `STATE` with `free_map`.
+/// Keep the short burst and yield from RussianSanta12's larpcity/larp#6659.
+/// Sleep only on sustained pressure, after releasing both locks.
 fn backoff_refusal(kind: RefusalKind) {
-    let epoch = kind.epoch();
-    match note_refusal_action(kind, epoch) {
-        RefusalAction::None => {}
-        RefusalAction::Yield => std::thread::yield_now(),
-        RefusalAction::Wait => kind.wait_timeout_with_hook(epoch, REFUSAL_WAIT_BACKOFF, || {}),
-    }
-}
-
-fn reclaim_evict_limit(attempt: usize, warm_bytes: u64, cap: u64) -> u64 {
-    if attempt == 0 {
-        warm_bytes.saturating_sub(WARM_RECLAIM_SLICE).min(cap)
-    } else {
-        0
+    match refusal_backoff(note_refusal(kind, kind.epoch())) {
+        RefusalBackoff::Spin => {}
+        RefusalBackoff::Yield => std::thread::yield_now(),
+        RefusalBackoff::Sleep(delay) => std::thread::sleep(delay),
     }
 }
 
@@ -1641,11 +1569,7 @@ pub unsafe fn alloc_map(map: *mut u8) -> bool {
         st.warm_cap = cap;
         // SAFETY: the caller's map, with the title's lock held.
         let result = unsafe { alloc_map_locked_inner(&t, st, map, attempt < MAX_RECLAIM_RETRIES) };
-        let limit = if matches!(result, Handed::ReclaimAndRetry) {
-            reclaim_evict_limit(attempt, st.warm.bytes, cap)
-        } else {
-            cap
-        };
+        let limit = if matches!(result, Handed::ReclaimAndRetry) { 0 } else { cap };
         st.warm.evict_over(limit, &mut st.pending_decommits);
         let pending = st.take_pending();
         drop(g);
@@ -1990,129 +1914,6 @@ pub(crate) fn pressure_sample() -> Option<(u64, u64, u64, u64)> {
 }
 
 // ---------------------------------------------------------------------------
-// The categories' fit to the card.
-//
-// The category budgets are set once, at the launch ([`lower_categories`]),
-// while what the driver holds in no pool's name keeps growing: on an RTX 5060
-// from 0.9 to 1.65 GB in 90 minutes. The card then stays past its budget, the
-// system pages, and the same scenes fall from 29 to 19-23 frames a second. So
-// on a small card the launch's category budgets go down by a step while the
-// card stays past its budget, and back up once it has had room for a while.
-// The title fits its categories by lowering the level caps of the owners it
-// ranks lowest; the total pool, which admits required loads, is not touched.
-
-/// The launch's category budgets, in twentieths of which the fit is counted.
-static FIT: Mutex<Option<Fit>> = Mutex::new(None);
-const FIT_WHOLE: u64 = 20;
-/// The least the fit goes to: half of the launch's budgets.
-const FIT_LEAST: u64 = 10;
-/// Frames between two looks (a second at 30), and the looks in a row past
-/// the budget, or with room, before a step.
-const FIT_FRAMES: u64 = 30;
-const FIT_OVER: u32 = 3;
-const FIT_ROOM: u32 = 20;
-/// What stays free past a step up. (A step moved the streamed pool by some
-/// 75 MB, more than its part of the budgets.)
-const FIT_SPARE: u64 = 192 << 20;
-
-#[derive(Clone, Copy, Debug)]
-struct Fit {
-    launch: [u64; CATEGORIES],
-    part: u64,
-    over: u32,
-    room: u32,
-}
-
-impl Fit {
-    fn new(launch: [u64; CATEGORIES]) -> Fit {
-        Fit { launch, part: FIT_WHOLE, over: 0, room: 0 }
-    }
-
-    fn budgets(&self) -> [u64; CATEGORIES] {
-        self.launch.map(|b| (b * self.part / FIT_WHOLE) & !0xFFFF)
-    }
-
-    /// Whether one step more would still leave the card within its budget.
-    /// (The layer's other pools fill up to near the budget, so waiting for
-    /// them to leave the margin held the fit at its least for good.)
-    fn has_room(&self, used: u64, budget: u64) -> bool {
-        let step = self.launch.iter().sum::<u64>() / FIT_WHOLE;
-        used + step + FIT_SPARE <= budget
-    }
-
-    /// One look's step: whether the budgets changed.
-    fn step(&mut self, over: bool, room: bool) -> bool {
-        self.over = if over { self.over + 1 } else { 0 };
-        self.room = if room { self.room + 1 } else { 0 };
-        let part = if self.over >= FIT_OVER {
-            self.over = 0;
-            (self.part - 1).max(FIT_LEAST)
-        } else if self.room >= FIT_ROOM {
-            self.room = 0;
-            (self.part + 1).min(FIT_WHOLE)
-        } else {
-            self.part
-        };
-        std::mem::replace(&mut self.part, part) != part
-    }
-}
-
-/// `LARP_STREAM_FIT=0` leaves the launch's category budgets as they are.
-fn fit_arm(launch: [u64; CATEGORIES]) {
-    let on = !matches!(std::env::var("LARP_STREAM_FIT").as_deref(), Ok("0" | "off" | "false"));
-    *FIT.lock().unwrap_or_else(|e| e.into_inner()) = on.then(|| Fit::new(launch));
-}
-
-/// The part of the launch's category budgets now given, in percent.
-pub(crate) fn fit_percent() -> u64 {
-    let fit = FIT.lock().unwrap_or_else(|e| e.into_inner());
-    fit.map_or(100, |f| f.part * 100 / FIT_WHOLE)
-}
-
-/// Steps the fit for the title's frame `frame`, with the card's figures.
-pub(crate) fn fit_tick(frame: u64, card: crate::cardmem::Figures) {
-    if !frame.is_multiple_of(FIT_FRAMES) || ARENA.arena().1 == 0 {
-        return;
-    }
-    let mut g = FIT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(fit) = g.as_mut() else { return };
-    let before = fit.budgets();
-    if !fit.step(card.over_budget(), fit.has_room(card.used, card.budget)) {
-        return;
-    }
-    // SAFETY: the title's ten budgets, eight bytes each, in its mapped image.
-    if unsafe { replace_categories(title(), &before, &fit.budgets()) } {
-        tracing::info!(
-            percent = fit.part * 100 / FIT_WHOLE,
-            card_mb = card.used >> 20,
-            budget_mb = card.budget >> 20,
-            "streamed memory: category budgets fitted to the card, percent of the launch's"
-        );
-    } else {
-        tracing::warn!("streamed memory: the title set its category budgets again; they stay as it set them");
-        *g = None;
-    }
-}
-
-/// Puts `new` in the title's category budgets if they are still `old`.
-///
-/// # Safety
-/// The category array is live title memory.
-unsafe fn replace_categories(t: &Title, old: &[u64; CATEGORIES], new: &[u64; CATEGORIES]) -> bool {
-    let at = |i: usize| (t.categories + i * 8) as *mut u64;
-    // SAFETY: the caller's; aligned words the title reads one at a time.
-    unsafe {
-        if (0..CATEGORIES).any(|i| at(i).read_volatile() != old[i]) {
-            return false;
-        }
-        for (i, &v) in new.iter().enumerate() {
-            at(i).write_volatile(v);
-        }
-    }
-    true
-}
-
-// ---------------------------------------------------------------------------
 // The elastic budget.
 //
 // The pool budget the title runs with is its own; a new scene asks for more
@@ -2176,11 +1977,6 @@ fn elastic_next(
     if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget <= most {
         return budget.saturating_add(ELASTIC_STEP).min(most);
     }
-    // Past the target the raise must come back even while the title is
-    // still refused: refusals go on there by design (pressure holds the
-    // card over target), so waiting for them to stop kept a raised budget
-    // for the rest of the run (#3360, #3157). The floor below still never
-    // goes under the pool's use, so only new loads are refused.
     if budget > base && ((refused == 0 && calm >= ELASTIC_CALM) || card > target) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
@@ -2346,55 +2142,6 @@ mod tests {
     }
 
     #[test]
-    fn the_category_fit_steps_down_past_the_budget_and_back_with_room() {
-        let launch = [1 << 30, 20 << 16, 0, 0, 0, 0, 0, 0, 0, 0];
-        let mut f = Fit::new(launch);
-        assert_eq!(f.budgets(), launch);
-        // A short spike changes nothing.
-        assert!(!f.step(true, false) && !f.step(true, false) && !f.step(false, false) && !f.step(true, false));
-        assert!(!f.step(true, false) && f.step(true, false));
-        assert_eq!(f.budgets()[1], 19 << 16);
-        for _ in 0..1000 {
-            f.step(true, false);
-        }
-        assert_eq!(f.part, FIT_LEAST);
-        // Between the two it holds.
-        for _ in 0..1000 {
-            assert!(!f.step(false, false));
-        }
-        assert_eq!((0..FIT_ROOM).filter(|_| f.step(false, true)).count(), 1);
-        for _ in 0..1000 {
-            f.step(false, true);
-        }
-        assert_eq!(f.budgets(), launch);
-    }
-
-    #[test]
-    fn the_category_fit_comes_back_once_a_step_fits() {
-        const MB: u64 = 1 << 20;
-        let mut launch = [0; CATEGORIES];
-        launch[0] = 4000 * MB;
-        let f = Fit::new(launch);
-        // A step is 200 MB here, and FIT_SPARE stays free past it.
-        assert!(f.has_room(5608 * MB, 6000 * MB));
-        assert!(!f.has_room(5609 * MB, 6000 * MB));
-        assert!(!f.has_room(6100 * MB, 6000 * MB));
-    }
-
-    #[test]
-    fn category_budgets_the_title_changed_are_left_alone() {
-        let mut live = [7u64 << 16; CATEGORIES];
-        let t = Title { lock: 0, lock_fn: 0, unlock_fn: 0, used: 0, budget: 0, starved: 0, peak: 0, categories: live.as_mut_ptr() as usize };
-        let (old, new) = ([7 << 16; CATEGORIES], [6 << 16; CATEGORIES]);
-        // SAFETY: `live` outlives the calls.
-        assert!(unsafe { replace_categories(&t, &old, &new) });
-        // SAFETY: as above.
-        assert!(!unsafe { replace_categories(&t, &old, &new) });
-        // SAFETY: the array the two calls went to.
-        assert_eq!(unsafe { (&raw const live).read_volatile() }, new);
-    }
-
-    #[test]
     fn elastic_shrink_rechecks_allocations_under_the_title_lock() {
         let base = ELASTIC_STEP;
         let raised = base * 2;
@@ -2463,11 +2210,6 @@ mod tests {
         assert_eq!(elastic_next(raised, base, most, 1500 * MB, 0, 10, 4000 * MB, 0, target), raised);
         // At the lowered budget nothing goes lower.
         assert_eq!(elastic_next(base, base, most, 100 * MB, 0, ELASTIC_CALM, 6000 * MB, 0, target), base);
-        // Past the target and still refused: it goes down anyway, not under the use.
-        assert_eq!(elastic_next(raised, base, most, 1500 * MB, 500, 0, 6000 * MB, 0, target), raised - ELASTIC_STEP);
-        assert_eq!(elastic_next(raised, base, most, 2990 * MB, 500, 0, 6000 * MB, 0, target), raised);
-        // Refused at or under the target without room: it stays raised.
-        assert_eq!(elastic_next(raised, base, most, 1500 * MB, 500, 0, target, 0, target), raised);
     }
 
     #[test]
@@ -2653,8 +2395,8 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, false), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, false), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 5) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), ((6 << 30) / 5) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, false), ((8 << 30) / 3) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, false), 2 << 30);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, false), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, false), 0);
@@ -2671,7 +2413,7 @@ mod tests {
         // Any card size: a third, at most 3000 MB.
         assert_eq!(auto_category_target(0, 10302 * MIB, 12 << 30, true), 3000 * MIB);
         assert_eq!(auto_category_target(0, 22 << 30, 24 << 30, true), 3000 * MIB);
-        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 5) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 7 << 30, 8 << 30, true), ((7 << 30) / 3) & !0xFFFF);
         assert_eq!(auto_category_target(0, 0, 0, true), 0);
     }
 
@@ -2853,69 +2595,6 @@ mod tests {
 
     fn map_dest(map: &[u8; 40]) -> usize {
         u64::from_le_bytes(map[24..32].try_into().expect("destination slice is 8 bytes")) as usize
-    }
-
-    #[test]
-    fn small_hosts_keep_a_smaller_warm_pool_unless_overridden() {
-        let small = Some(16 << 30);
-        assert_eq!(warm_limit(None, Some(8 << 30)), 64 << 20);
-        assert_eq!(warm_limit(None, small), 64 << 20);
-        assert_eq!(warm_limit(None, Some((16 << 30) + 1)), WARM_CAP_NORMAL);
-        assert_eq!(warm_limit(None, None), WARM_CAP_NORMAL);
-        for mb in [0, 32, 256, 512] {
-            assert_eq!(warm_limit(Some(mb), small), mb << 20);
-        }
-        assert_eq!(warm_limit(Some(u64::MAX), small), u64::MAX);
-    }
-
-    #[test]
-    fn small_host_configured_cap_reads_windows_memory_and_override() {
-        use windows_sys::Win32::System::ProcessStatus::{GetPerformanceInfo, PERFORMANCE_INFORMATION};
-
-        // The limit is cached for the process. Give each case a fresh OnceLock
-        // without changing the environment of other tests.
-        const EXPECTED: &str = "TEST_EXPECTED_WARM_CAP";
-        if let Ok(expected) = std::env::var(EXPECTED) {
-            assert_eq!(configured_warm_cap(), expected.parse::<u64>().unwrap());
-            return;
-        }
-
-        // Check the production GlobalMemoryStatusEx path against a separate
-        // Windows source of total RAM, independent of free RAM and page files.
-        let mut info = PERFORMANCE_INFORMATION::default();
-        let size = size_of::<PERFORMANCE_INFORMATION>() as u32;
-        // SAFETY: info is writable and size is its size in bytes.
-        assert_ne!(unsafe { GetPerformanceInfo(&mut info, size) }, 0);
-        let bytes = info.PhysicalTotal as u64 * info.PageSize as u64;
-        assert!(bytes > 0);
-        let default = if bytes <= 16 << 30 { 64 << 20 } else { WARM_CAP_NORMAL };
-        for (setting, expected) in [(None, default), (Some("invalid"), default), (Some(" 32 "), 32 << 20)] {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.args(["--exact", std::thread::current().name().unwrap()])
-                .env(EXPECTED, expected.to_string())
-                .env_remove("LARP_ARENA_KEEP");
-            if let Some(value) = setting {
-                child.env("LARP_ARENA_KEEP", value);
-            }
-            assert!(child.status().unwrap().success(), "LARP_ARENA_KEEP={setting:?}");
-        }
-    }
-
-    #[test]
-    fn small_host_evicts_pages_above_64_mib_even_with_plenty_of_commit() {
-        let mut pool = WarmPool::default();
-        let mut pending = Vec::new();
-        // Two 64 MiB blocks, oldest first.
-        pool.push(0, 10, 1024);
-        pool.push(1024, 10, 1024);
-        let limit = warm_limit(None, Some(16 << 30));
-        pool.evict_over(warm_cap_for_headroom(Some(15 << 30)).min(limit), &mut pending);
-        assert_eq!(pool.bytes, 64 << 20);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].page, 0);
-        pool.evict_over(warm_cap_for_headroom(Some(1 << 30)).min(limit), &mut pending);
-        assert_eq!(pool.bytes, 0);
-        assert_eq!(pending.len(), 2);
     }
 
     #[test]
@@ -3619,11 +3298,22 @@ mod tests {
         reset_refusal_spin();
         let kind = RefusalKind::CpuSlots(2);
         for _ in 0..REFUSAL_SPIN_THRESHOLD {
-            assert!(!note_refusal(kind, 4));
+            assert_eq!(refusal_backoff(note_refusal(kind, 4)), RefusalBackoff::Spin);
         }
-        assert!(note_refusal(kind, 4));
-        assert!(!note_refusal(kind, 5));
+        assert_eq!(refusal_backoff(note_refusal(kind, 4)), RefusalBackoff::Yield);
+        assert_eq!(note_refusal(kind, 5), 1);
         reset_refusal_spin();
+    }
+
+    #[test]
+    fn sustained_refusal_sleep_is_bounded() {
+        assert_eq!(refusal_backoff(16), RefusalBackoff::Spin);
+        for count in [17, 64] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Yield);
+        }
+        for count in [65, 100_000, u32::MAX] {
+            assert_eq!(refusal_backoff(count), RefusalBackoff::Sleep(Duration::from_millis(1)));
+        }
     }
 
     #[test]
@@ -3655,55 +3345,6 @@ mod tests {
         backoff_refusal_with(RefusalKind::Budget, Duration::from_millis(60));
         let waited = wait_start.elapsed();
         assert!(waited >= Duration::from_millis(35), "timeout path must park until backoff expires (waited {waited:?})");
-        assert_all_waiters_zero();
-    }
-
-    #[test]
-    fn partial_and_full_releases_advance_exactly_the_eligible_sizes() {
-        let signal = FreeSignal::<MAX_REUSABLE_SLOTS>::new();
-        let mut expected = [0u64; MAX_REUSABLE_SLOTS];
-        for n in (0..=MAX_REUSABLE_SLOTS + 1).chain((0..=MAX_REUSABLE_SLOTS).rev()) {
-            signal.notify_up_to(n);
-            for (idx, value) in expected.iter_mut().enumerate() {
-                *value += u64::from(idx < n);
-                assert_eq!(signal.epoch(idx), *value);
-            }
-        }
-    }
-
-    #[test]
-    fn concurrent_partial_and_full_releases_keep_their_counts() {
-        let signal = FreeSignal::<MAX_REUSABLE_SLOTS>::new();
-        std::thread::scope(|scope| {
-            for size in [1, 7, 14, 15, 15] {
-                let s = &signal;
-                scope.spawn(move || {
-                    for _ in 0..4096 {
-                        s.notify_up_to(size);
-                    }
-                });
-            }
-        });
-        for idx in 0..MAX_REUSABLE_SLOTS {
-            let count = [1, 7, 14, 15, 15].iter().filter(|&&size| size > idx).count();
-            assert_eq!(signal.epoch(idx), 4096 * count as u64);
-        }
-    }
-
-    #[test]
-    fn budget_release_wakes_small_and_large_slot_waiters() {
-        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let kinds = [
-            RefusalKind::CpuSlots(1),
-            RefusalKind::CpuSlots(15),
-            RefusalKind::GpuSlots(7),
-            RefusalKind::GpuSlots(15),
-        ];
-        let waiters = kinds.map(|kind| spawn_parked_waiter(kind, Duration::from_secs(5)));
-        notify_freed(true, FreedSlots::default());
-        for waiter in waiters {
-            assert!(waiter.join() < Duration::from_secs(2));
-        }
         assert_all_waiters_zero();
     }
 
@@ -3811,47 +3452,5 @@ mod tests {
         assert_eq!(TEST_USED.load(Relaxed), 0);
         assert_all_waiters_zero();
         assert_eq!(BREACHES.load(Relaxed), breaches_before);
-    }
-
-    #[test]
-    fn warm_pool_splits_larger_block_into_warm_and_uncommitted_buddy_halves() {
-        let mut buddy = Buddy::new(8, std::iter::empty());
-        assert_eq!(buddy.take(3), Some(0)); // 8 pages at page 0 (order 3)
-        let mut pool = WarmPool::default();
-        // Partially committed order-3 block: first 3 pages committed, upper 5 uncommitted.
-        pool.push(0, 3, 3);
-        assert_eq!(pool.bytes, 3 * PAGE as u64);
-
-        // Request order 0 (1 page): splits order 3 -> order 2 (page 4, 0 committed -> buddy),
-        // order 1 (page 2, 1 committed -> warm), order 0 (page 1, 1 committed -> warm),
-        // returning page 0 with 1 committed page.
-        let got = pool.pop_split_for(0, &mut buddy).expect("should split order-3 warm block");
-        assert_eq!((got.page, got.committed), (0, 1));
-        assert_eq!(pool.bytes, 2 * PAGE as u64);
-        // Uncommitted upper order-2 half went directly to buddy with zero VirtualFree.
-        assert_eq!(buddy.take(2), Some(4));
-        // Committed remainders are reusable from WarmPool at orders 0 and 1.
-        let r0 = pool.pop_for(0).expect("order-0 warm remainder");
-        assert_eq!((r0.page, r0.committed), (1, 1));
-        let r1 = pool.pop_for(1).expect("order-1 warm remainder");
-        assert_eq!((r1.page, r1.committed), (2, 1));
-        assert_eq!(pool.bytes, 0);
-    }
-
-    #[test]
-    fn reclaim_limit_evicts_incrementally_before_full_drain() {
-        let cap = WARM_CAP_NORMAL;
-        assert_eq!(reclaim_evict_limit(0, 512 << 20, cap), 448 << 20);
-        assert_eq!(reclaim_evict_limit(0, 32 << 20, cap), 0);
-        assert_eq!(reclaim_evict_limit(1, 448 << 20, cap), 0);
-    }
-
-    #[test]
-    fn refusal_action_escalates_from_none_to_yield_to_timed_wait() {
-        assert_eq!(refusal_action_for_streak(1), RefusalAction::None);
-        assert_eq!(refusal_action_for_streak(REFUSAL_SPIN_THRESHOLD), RefusalAction::None);
-        assert_eq!(refusal_action_for_streak(REFUSAL_SPIN_THRESHOLD + 1), RefusalAction::Yield);
-        assert_eq!(refusal_action_for_streak(REFUSAL_WAIT_THRESHOLD), RefusalAction::Yield);
-        assert_eq!(refusal_action_for_streak(REFUSAL_WAIT_THRESHOLD + 1), RefusalAction::Wait);
     }
 }

@@ -1118,10 +1118,6 @@ struct Late {
     state: Mutex<Bytes>,
     /// Both readers must finish this event before advancing in queue order.
     settled: Condvar,
-    /// Owning background shard, woken when the drain or release settles a
-    /// blocker (`DrainOnly` or `BOUND`-deferred) that deferred later events
-    /// for this address.
-    shard: OnceLock<std::sync::Weak<Shard>>,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Late {}
@@ -1157,68 +1153,11 @@ impl Bytes {
 
 impl Late {
     fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, read_by: ReadBy) -> Arc<Late> {
-        Arc::new(Late {
-            hosted,
-            shape,
-            address,
-            read_by,
-            state: Mutex::new(Bytes::Waiting),
-            settled: Condvar::new(),
-            shard: OnceLock::new(),
-        })
+        Arc::new(Late { hosted, shape, address, read_by, state: Mutex::new(Bytes::Waiting), settled: Condvar::new() })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn wake_shard(&self) {
-        if let Some(shard) = self.shard.get().and_then(std::sync::Weak::upgrade) {
-            shard.wake_deferred();
-        }
-    }
-
-    fn notify_settled(&self) {
-        self.settled.notify_all();
-        self.wake_shard();
-    }
-
-    /// Background shard worker attempt: reads and publishes `self` if it is
-    /// eligible for background reading, without parking the shard thread on
-    /// `DrainOnly` or `BOUND`-deferred events. Returns `true` when `self` is
-    /// settled (later same-address events may proceed), or `false` when it is
-    /// still pending for the drain (only this address must defer).
-    fn try_read_background(&self, read: impl FnOnce() -> Bytes) -> bool {
-        {
-            let mut state = self.state();
-            if matches!(self.read_by, ReadBy::DrainOnly) {
-                return !state.pending();
-            }
-            if matches!(*state, Bytes::Reading | Bytes::Cancelled) {
-                return false;
-            }
-            if !matches!(*state, Bytes::Waiting) {
-                return true;
-            }
-            *state = Bytes::Reading;
-        }
-
-        let (next, panic) = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)) {
-            Ok(next) => (next, None),
-            Err(error) => (Bytes::Waiting, Some(error)),
-        };
-        let settled = {
-            let mut state = self.state();
-            *state = if matches!(*state, Bytes::Cancelled) { Bytes::Dropped } else { next };
-            !state.pending()
-        };
-        self.settled.notify_all();
-        if panic.is_some() {
-            tracing::warn!("texture events: reader panicked, leaving unread bytes to the drain");
-        }
-        // The shard is already advancing this address. Only external
-        // settlement needs to wake it and scan the blocked queues again.
-        settled
     }
 
     // Both queues follow registry order. Neither reader may pass a read
@@ -1249,13 +1188,9 @@ impl Late {
         };
         let mut state = self.state();
         *state = if matches!(*state, Bytes::Cancelled) { Bytes::Dropped } else { next };
-        let settled = !state.pending();
         self.settled.notify_all();
         if let Some(error) = panic {
             drop(state);
-            if settled {
-                self.wake_shard();
-            }
             if by_drain {
                 std::panic::resume_unwind(error);
             }
@@ -1266,11 +1201,6 @@ impl Late {
         // A later, smaller upload must not overtake it.
         while !by_drain && state.pending() {
             state = self.settled.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        let done = !state.pending();
-        drop(state);
-        if done {
-            self.wake_shard();
         }
     }
 }
@@ -1373,12 +1303,9 @@ fn read_bytes(late: &Late, by_drain: bool) -> Bytes {
 // Each address has one reader. Producers enqueue under the registry lock,
 // in the same order as the drain's uploads. Never hold a shard across a
 // read: read_late may itself take the registry and upload locks.
-// `waiting` is a strict leaf lock so drain/release settlement can wake a
-// worker whose deferred per-address queues became unblocked.
 #[derive(Default)]
 struct Shard {
     waiting: Mutex<VecDeque<(Arc<Late>, crate::list::DetileQueued)>>,
-    deferred_woken: AtomicBool,
     ready: Condvar,
 }
 
@@ -1388,13 +1315,6 @@ impl Shard {
         self.ready.notify_one();
     }
 
-    fn wake_deferred(&self) {
-        self.deferred_woken.store(true, std::sync::atomic::Ordering::Release);
-        let _waiting = lock(&self.waiting);
-        self.ready.notify_one();
-    }
-
-    #[cfg(test)]
     fn pop(&self) -> Arc<Late> {
         let mut waiting = lock(&self.waiting);
         loop {
@@ -1405,74 +1325,11 @@ impl Shard {
         }
     }
 
-    fn drain_unblocked(
-        blocked: &mut std::collections::HashMap<u64, VecDeque<Arc<Late>>>,
-        read: &mut impl FnMut(&Late) -> Bytes,
-    ) {
-        if blocked.is_empty() {
-            return;
-        }
-        let ready_addrs: Vec<u64> = blocked
-            .iter()
-            .filter_map(|(&addr, q)| q.front().is_some_and(|head| !head.state().pending()).then_some(addr))
-            .collect();
-        for addr in ready_addrs {
-            let Some(mut q) = blocked.remove(&addr) else {
-                continue;
-            };
-            while let Some(late) = q.pop_front() {
-                if !late.try_read_background(|| read(&late)) {
-                    q.push_front(late);
-                    blocked.insert(addr, q);
-                    break;
-                }
-            }
-        }
-    }
-
-    fn run_with(
-        &self,
-        mut read: impl FnMut(&Late) -> Bytes,
-        mut stop: impl FnMut(&std::collections::HashMap<u64, VecDeque<Arc<Late>>>) -> bool,
-    ) {
-        let mut blocked: std::collections::HashMap<u64, VecDeque<Arc<Late>>> = std::collections::HashMap::new();
-        loop {
-            if self.deferred_woken.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                Self::drain_unblocked(&mut blocked, &mut read);
-            }
-            let next = {
-                let mut waiting = lock(&self.waiting);
-                loop {
-                    if let Some((late, _)) = waiting.pop_front() {
-                        break Some(late);
-                    }
-                    if self.deferred_woken.load(std::sync::atomic::Ordering::Acquire) {
-                        break None;
-                    }
-                    if stop(&blocked) {
-                        return;
-                    }
-                    waiting = self.ready.wait(waiting).unwrap_or_else(|e| e.into_inner());
-                }
-            };
-            let Some(late) = next else {
-                continue;
-            };
-            if let Some(q) = blocked.get_mut(&late.address) {
-                q.push_back(late);
-                continue;
-            }
-            if !late.try_read_background(|| read(&late)) {
-                let mut q = VecDeque::new();
-                let addr = late.address;
-                q.push_back(late);
-                blocked.insert(addr, q);
-            }
-        }
-    }
-
     fn run(&self) {
-        self.run_with(|late| read_bytes(late, false), |_| false);
+        loop {
+            let late = self.pop();
+            read_late(&late, false);
+        }
     }
 }
 
@@ -1494,10 +1351,6 @@ fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
         .unwrap_or_else(|| crate::mips::pool_workers(logical))
 }
 
-/// The reader for a texture's address. Mixed (splitmix64's finalizer)
-/// rather than `(address >> 12) ^ (address >> 24)`: textures are 64 KiB
-/// aligned, so their low page bits are zero and that sum sent every texture
-/// of one 16 MiB range to the same reader.
 fn shard_index(address: u64, count: usize) -> usize {
     if count <= 1 {
         return 0;
@@ -1607,9 +1460,7 @@ impl Queue {
         late.hosted.queued.fetch_add(1, Relaxed);
         self.uploads.push(Pending { late: late.clone(), frame });
         if !shards.is_empty() {
-            let shard = &shards[shard_index(late.address, shards.len())];
-            let _ = late.shard.set(Arc::downgrade(shard));
-            shard.push(late);
+            shards[shard_index(late.address, shards.len())].push(late);
         }
     }
 
@@ -1840,45 +1691,8 @@ fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
 /// One event at a time: its registry decision, host texture and upload.
 static EVENT: Mutex<()> = Mutex::new(());
 
-/// Keep a large allocation through a burst. Only retire it on the next
-/// small read after this many frames without using more than a quarter.
-const READ_REUSE_FRAMES: u64 = 120;
-
-#[derive(Default)]
-struct ReadBuffer {
-    bytes: Vec<u8>,
-    last_large: u64,
-}
-
-impl ReadBuffer {
-    fn prepare(&mut self, size: usize, frame: u64) -> &mut [u8] {
-        let capacity = self.bytes.capacity();
-        // Use the dedicated upload threshold for large CPU reads too. Only the
-        // current runs matter, so drop old storage before allocating more.
-        if size > capacity && size > OWN_UPLOAD as usize {
-            self.bytes = Vec::new();
-            // Keep geometric growth without copying the previous texture.
-            self.bytes.reserve_exact(size.max(capacity * 2));
-        } else if capacity > OWN_UPLOAD as usize
-            && size <= capacity / 4
-            && frame.saturating_sub(self.last_large) >= READ_REUSE_FRAMES
-        {
-            self.bytes = Vec::new();
-        }
-        if self.bytes.len() < size {
-            self.bytes.resize(size, 0);
-        }
-        if size > self.bytes.capacity() / 4 {
-            self.last_large = frame;
-        }
-        &mut self.bytes[..size]
-    }
-}
-
 thread_local! {
-    static READ: std::cell::RefCell<ReadBuffer> = const {
-        std::cell::RefCell::new(ReadBuffer { bytes: Vec::new(), last_large: 0 })
-    };
+    static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Who reads title memory through [`with_runs`] (counted apart where pages
@@ -1904,7 +1718,10 @@ enum Reader {
 fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, f: impl FnOnce(&[u8]) -> R) -> (R, u64) {
     READ.with(|read| {
         let mut read = read.borrow_mut();
-        let bytes = read.prepare(size, crate::frame::current());
+        if read.len() < size {
+            read.resize(size, 0);
+        }
+        let bytes = &mut read[..size];
         let mut missing = 0;
         for &(at, len) in runs {
             let (at, len) = (at as usize, len as usize);
@@ -2417,7 +2234,6 @@ pub(crate) fn take_test_mirror(handle: u64) -> bool {
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
 /// texture object lies at its address (counted).
-#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) fn left(view: &View) {
     if let View::Placed(false, resource, desc) = view
         && resource[0] != BUFFER
@@ -3207,51 +3023,7 @@ pub(crate) fn due() -> Vec<u64> {
 /// Slots that show a texture whose memory the title released: the
 /// submission whose lists were the last sent when the drain heard of it,
 /// the frame then, the slot and the texture.
-static LINGER: Mutex<LingerQueue<Arc<Hosted>>> = Mutex::new(LingerQueue::new());
-
-struct LingerQueue<T> {
-    entries: Vec<(u64, u64, u64, T)>,
-    earliest_frame: u64,
-    earliest_submission: u64,
-}
-
-impl<T> LingerQueue<T> {
-    const fn new() -> Self {
-        Self { entries: Vec::new(), earliest_frame: u64::MAX, earliest_submission: u64::MAX }
-    }
-
-    fn push(&mut self, number: u64, since: u64, handle: u64, value: T) {
-        self.entries.push((number, since, handle, value));
-        self.earliest_frame = self.earliest_frame.min(since + LINGER_FRAMES);
-        self.earliest_submission = self.earliest_submission.min(number);
-    }
-
-    // The minima can belong to different entries. They can rule out a
-    // scan, never authorize a release. Holds may change within one frame.
-    fn ready(&self, finished: u64, frame: u64) -> bool {
-        finished >= self.earliest_submission && frame >= self.earliest_frame
-    }
-
-    fn drain_ready(&mut self, finished: u64, frame: u64, mut held: impl FnMut(&u64) -> bool) -> Vec<(u64, T)> {
-        let mut over = Vec::new();
-        self.earliest_submission = u64::MAX;
-        self.earliest_frame = u64::MAX;
-        let mut i = 0;
-        while i < self.entries.len() {
-            let (number, since, handle, _) = &self.entries[i];
-            let due = since + LINGER_FRAMES;
-            if *number <= finished && due <= frame && !held(handle) {
-                let (_, _, handle, value) = self.entries.swap_remove(i);
-                over.push((handle, value));
-            } else {
-                self.earliest_frame = self.earliest_frame.min(due);
-                self.earliest_submission = self.earliest_submission.min(*number);
-                i += 1;
-            }
-        }
-        over
-    }
-}
+static LINGER: Mutex<Vec<(u64, u64, u64, Arc<Hosted>)>> = Mutex::new(Vec::new());
 static LINGERING: AtomicU64 = AtomicU64::new(0);
 
 /// Frames a slot keeps a released texture: the title's own wait between a
@@ -3270,7 +3042,7 @@ const LINGER_FRAMES: u64 = 2;
 /// [`LINGER_FRAMES`] frames have gone by ([`lingered`]).
 pub(crate) fn linger(handle: u64, hosted: Arc<Hosted>, number: u64) {
     add(LINGER_BEGUN, 1);
-    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push(number, crate::frame::current(), handle, hosted);
+    LINGER.lock().unwrap_or_else(|e| e.into_inner()).push((number, crate::frame::current(), handle, hosted));
     LINGERING.fetch_add(1, Relaxed);
 }
 
@@ -3287,17 +3059,27 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     }
     let frame = crate::frame::current();
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
-    let mut over = {
+    let mut over = Vec::new();
+    {
         let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
-        if !all.ready(finished, frame) {
-            return Vec::new();
-        }
+        // A freed slot held on it stays until its hold ends ([`freed_held`]).
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
-        all.drain_ready(finished, frame, |handle| {
-            holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                || freed_holding.as_ref().is_some_and(|f| f.contains_key(handle))
-        })
-    };
+        let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
+        let mut i = 0;
+        while i < all.len() {
+            let (number, since, handle, _) = &all[i];
+            if *number <= finished
+                && since + LINGER_FRAMES <= frame
+                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
+                && !freed_held(handle)
+            {
+                let (_, _, handle, hosted) = all.swap_remove(i);
+                over.push((handle, hosted));
+            } else {
+                i += 1;
+            }
+        }
+    }
     drop(holding);
     if over.is_empty() {
         return over;
@@ -3752,7 +3534,7 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                     Bytes::Reading => Bytes::Cancelled,
                 };
                 drop(state);
-                p.late.notify_settled();
+                p.late.settled.notify_all();
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
@@ -4833,7 +4615,6 @@ pub(crate) fn take() -> Option<Drained> {
             Bytes::Read(Some((buffer, offset)), _) => Some((buffer, offset, late.shape.clone())),
             _ => None,
         };
-        late.notify_settled();
         if let Some((_, _, shape)) = &from
             && let Some(Some(f)) = shape.footprints.get()
         {
@@ -6454,25 +6235,6 @@ pub mod mips {
     }
 }
 
-#[test]
-fn linger_bounds_never_release_early_or_hide_a_changed_hold() {
-    let mut q = LingerQueue::new();
-    q.push(9, 2, 1, 'a');
-    q.push(4, 8, 2, 'b');
-    assert!(!q.ready(3, 10));
-    assert!(!q.ready(9, 3));
-    assert!(q.ready(4, 4));
-    assert!(q.drain_ready(4, 4, |_| panic!("neither entry is due")).is_empty());
-    assert!(q.drain_ready(9, 4, |h| *h == 1).is_empty());
-    assert!(q.ready(9, 4));
-    assert_eq!(q.drain_ready(9, 4, |_| false), [(1, 'a')]);
-    assert!(!q.ready(9, 9));
-    assert_eq!(q.drain_ready(9, 10, |_| false), [(2, 'b')]);
-    assert!(!q.ready(9, 10));
-    q.push(10, 10, 3, 'c');
-    assert!(q.ready(10, 12));
-}
-
 #[cfg(test)]
 mod registry_tests {
     use super::*;
@@ -6483,7 +6245,6 @@ mod registry_tests {
         // <=16 logical threads keep two readers (`mips::pool_workers`).
         assert_eq!(texture_threads(16, None), 2);
         assert_eq!(texture_threads(18, None), 3);
-        assert_eq!(texture_threads(24, None), 4);
         assert_eq!(texture_threads(12, Some(" 1 ")), 1);
         assert_eq!(texture_threads(12, Some("8")), 8);
         for invalid in ["0", "9", "bogus"] {
@@ -6535,11 +6296,9 @@ mod registry_tests {
         }
         // Drain the second shard first. Same-address events and collisions
         // both retain their original order, independently of the first.
-        for index in [1, 0] {
-            let expected: Vec<usize> =
-                (0..events.len()).filter(|&i| shard_index(events[i].address, shards.len()) == index).collect();
+        for (index, expected) in [(1, &[0, 2, 3, 5][..]), (0, &[1, 4][..])] {
             assert_eq!(lock(&shards[index].waiting).len(), expected.len());
-            for i in expected {
+            for &i in expected {
                 assert!(Arc::ptr_eq(&shards[index].pop(), &events[i]));
             }
         }
@@ -6668,79 +6427,6 @@ mod registry_tests {
         assert_eq!(result.recv_timeout(LIMIT).unwrap(), 2);
         worker.join().unwrap();
         assert_eq!(hosted.present.load(Relaxed), 1);
-    }
-
-    #[test]
-    fn drain_only_and_bound_deferred_do_not_block_unrelated_addresses_on_same_shard() {
-        use std::sync::mpsc::{self, RecvTimeoutError};
-        use std::time::Duration;
-
-        const LIMIT: Duration = Duration::from_secs(5);
-        let key = [3, 0, 0, 0, 64, 0, 64, 0x70001, 28, 1, 0, 1, 0, 0];
-        let hosted_a = Hosted::for_compaction_test(0);
-        let hosted_b = Hosted::for_compaction_test(0);
-        let hosted_c = Hosted::for_compaction_test(0);
-        let make = |hosted: &Arc<Hosted>, addr, level, read_by| {
-            Late::new(hosted.clone(), Arc::new(make_shape(&key, level, true).unwrap()), addr, read_by)
-        };
-
-        let shard = Arc::new(Shard::default());
-        let shards = [shard.clone()];
-        let mut queue = Queue::default();
-        // All three addresses map onto the single shard.
-        queue.enqueue(make(&hosted_a, 0x1000, 2, ReadBy::DrainOnly), 0, &shards);
-        queue.enqueue(make(&hosted_a, 0x1000, 1, ReadBy::Either), 0, &shards);
-        queue.enqueue(make(&hosted_b, 0x2000, 1, ReadBy::Either), 0, &shards);
-        queue.enqueue(make(&hosted_c, 0x3000, 2, ReadBy::Either), 0, &shards);
-        queue.enqueue(make(&hosted_c, 0x3000, 1, ReadBy::Either), 0, &shards);
-
-        let a_drain = queue.uploads[0].late.clone();
-        let c_bound = queue.uploads[3].late.clone();
-
-        let (tx, rx) = mpsc::channel();
-        let done_flag = Arc::new(AtomicBool::new(false));
-        let stop_flag = done_flag.clone();
-        let worker_shard = shard.clone();
-        let worker = std::thread::spawn(move || {
-            worker_shard.run_with(
-                |late| {
-                    // Simulate BOUND deferral on `0x3000` level 2 (returns Bytes::Waiting).
-                    if late.address == 0x3000 && late.shape.base == 2 {
-                        return Bytes::Waiting;
-                    }
-                    let prev = late.hosted.read_for_copy(late.address, &late.shape, 0);
-                    tx.send((late.address, late.shape.base, prev)).unwrap();
-                    Bytes::Read(None, 0)
-                },
-                |blocked| stop_flag.load(std::sync::atomic::Ordering::Acquire) && blocked.is_empty(),
-            );
-        });
-
-        // Unrelated `0x2000` must complete immediately even though `0x1000` (DrainOnly)
-        // sits ahead of it on the same shard.
-        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (0x2000, 1, NEVER_READ));
-        // Same-address followers (`0x1000` level 1 and `0x3000` level 1) must stay blocked.
-        assert_eq!(rx.recv_timeout(Duration::from_millis(60)), Err(RecvTimeoutError::Timeout));
-
-        // Drain settles `0x1000` DrainOnly -> same-address `0x1000` level 1 wakes and runs.
-        a_drain.read_with(true, || {
-            assert_eq!(hosted_a.read_for_copy(a_drain.address, &a_drain.shape, 0), NEVER_READ);
-            Bytes::Read(None, 0)
-        });
-        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (0x1000, 1, 2));
-        // `0x3000` level 1 is still blocked on `c_bound`.
-        assert_eq!(rx.recv_timeout(Duration::from_millis(60)), Err(RecvTimeoutError::Timeout));
-
-        // Drain settles `0x3000` BOUND-deferred -> `0x3000` level 1 wakes and runs.
-        c_bound.read_with(true, || {
-            assert_eq!(hosted_c.read_for_copy(c_bound.address, &c_bound.shape, 0), NEVER_READ);
-            Bytes::Read(None, 0)
-        });
-        assert_eq!(rx.recv_timeout(LIMIT).unwrap(), (0x3000, 1, 2));
-
-        done_flag.store(true, std::sync::atomic::Ordering::Release);
-        shard.wake_deferred();
-        worker.join().unwrap();
     }
 
     #[test]
@@ -7052,61 +6738,6 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod read_buffer_tests {
-    use super::{OWN_UPLOAD, READ_REUSE_FRAMES, ReadBuffer};
-
-    #[test]
-    fn growing_a_large_read_does_not_copy_the_previous_texture() {
-        let mut read = ReadBuffer::default();
-        let size = OWN_UPLOAD as usize;
-        read.prepare(size, 0).fill(0xab);
-        let next = read.prepare(size + 1, 1);
-        assert_eq!(next.len(), size + 1);
-        assert!(next.iter().all(|&byte| byte == 0));
-        assert!(read.bytes.capacity() >= 2 * size);
-    }
-
-    #[test]
-    fn large_reads_refresh_the_window_and_small_reads_eventually_release_the_peak() {
-        let mut read = ReadBuffer::default();
-        let large = OWN_UPLOAD as usize + 4096;
-        let start = 17;
-        let again = start + READ_REUSE_FRAMES - 1;
-        let expires = again + READ_REUSE_FRAMES;
-        let peak = read.prepare(large, start).as_ptr();
-        let quarter = read.bytes.capacity() / 4;
-        assert_eq!(read.prepare(quarter, again).as_ptr(), peak);
-        assert_eq!(read.prepare(quarter + 1, again).as_ptr(), peak);
-        assert_eq!(read.prepare(64, expires - 1).as_ptr(), peak);
-        assert!(read.bytes.capacity() >= large);
-        assert_eq!(read.prepare(quarter, expires).len(), quarter);
-        assert!(read.bytes.capacity() <= OWN_UPLOAD as usize);
-    }
-
-    #[test]
-    fn a_smaller_replacement_can_itself_be_large() {
-        let mut read = ReadBuffer::default();
-        let next = OWN_UPLOAD as usize + 4096;
-        read.prepare(4 * next, 0);
-        let replacement = read.prepare(next, READ_REUSE_FRAMES).as_ptr();
-        assert!(read.bytes.capacity() < 4 * next);
-        assert_eq!(read.prepare(1, READ_REUSE_FRAMES + 1).as_ptr(), replacement);
-        assert!(read.bytes.capacity() >= next);
-    }
-
-    #[test]
-    fn ordinary_reads_reuse_storage_and_expose_only_the_requested_prefix() {
-        let mut read = ReadBuffer::default();
-        let size = OWN_UPLOAD as usize;
-        let first = read.prepare(size, 0).as_ptr();
-        assert!(read.prepare(0, READ_REUSE_FRAMES).is_empty());
-        assert_eq!(read.prepare(1, READ_REUSE_FRAMES * 2).as_ptr(), first);
-        assert_eq!(read.prepare(size, READ_REUSE_FRAMES * 3).len(), size);
-        assert_eq!(read.bytes.as_ptr(), first);
     }
 }
 

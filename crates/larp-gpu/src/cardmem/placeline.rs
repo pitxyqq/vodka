@@ -8,12 +8,6 @@ use crate::askwhy::Who;
 use crate::shadow::Shadow;
 
 const PER_FRAME: u64 = 64 << 20;
-/// The most brought back in a frame past the placement line
-/// ([`super::bring_back_room`]): each copy is made again from title memory.
-const BACK_PER_FRAME: u64 = 16 << 20;
-/// Frames between two looks for ended copies in [`SPILLS`] while nothing
-/// is promoted.
-const PRUNE_FRAMES: u64 = 128;
 const UNTRACKED: u64 = 0;
 const SPILLED: u64 = 1;
 const INELIGIBLE: u64 = u64::MAX;
@@ -72,36 +66,6 @@ impl Mark {
 }
 
 static SPILLS: Mutex<Vec<Weak<Shadow>>> = Mutex::new(Vec::new());
-/// Bytes given back to the PC's memory and brought to the card, this run.
-static MOVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-
-pub(super) fn moved_bytes() -> [u64; 2] {
-    MOVED.each_ref().map(|b| b.load(Relaxed))
-}
-
-/// What cold card copies give back this frame: (idle ms, idle frames, the
-/// most bytes). Nothing until the card nears its budget. A tight card is
-/// past its target for whole sessions (the target leaves an eighth free),
-/// and a copy given back is read over the bus when it is wanted again.
-fn give_back(f: &super::Figures) -> Option<(u64, u64, u64)> {
-    if f.budget == 0 || !f.near_budget() {
-        None
-    } else if f.used > f.budget + (256 << 20) {
-        Some((1_000, 15, PER_FRAME * 4))
-    } else if f.over_budget() {
-        Some((2_000, 30, PER_FRAME * 2))
-    } else {
-        Some((5_000, 60, PER_FRAME))
-    }
-}
-
-/// Lets go of copies that ended or can no longer move: a `Weak` keeps the
-/// copy's record allocated.
-fn prune(frame: u64) {
-    if frame.is_multiple_of(PRUNE_FRAMES) {
-        SPILLS.lock().unwrap_or_else(|e| e.into_inner()).retain(|w| w.upgrade().is_some_and(|c| c.place.eligible()));
-    }
-}
 
 /// Called after a shadow is stored, with neither shadow table locked.
 pub(crate) fn note(copy: &Arc<Shadow>) {
@@ -147,41 +111,13 @@ pub(crate) fn mover() {
         return;
     }
 
-    // Near the budget, cold card copies give VRAM back instead of promoting
-    // more into it: demote up to a frame's worth of idle read-only shadows
-    // to system RAM (they re-promote through the spill path when asked for
-    // again with room). (Adapted from skuza-oss/vodka #975.)
-    if let Some(f) = super::figures()
-        && let Some((idle_ms, idle_frames, budget_bytes)) = give_back(&f)
-    {
-        prune(frame);
-        let demoted = crate::shadow::demote_cold(budget_bytes, idle_ms, idle_frames);
-        if demoted != 0 {
-            MOVED[0].fetch_add(demoted, Relaxed);
-            super::note_demotion(frame);
-            tracing::debug!(
-                frame,
-                mib = (demoted as f64) / ((1 << 20) as f64),
-                "card memory: demoted cold shadows to system RAM"
-            );
-        }
-        return;
-    }
-
-    // Sample even without candidates, once per frame: the placement line
-    // opens only after a calm streak with no pressure. A tight card in play
-    // has none, so what it gave back returns by a line of its own.
+    // Sample even without candidates, once per frame. Still prune expired
+    // spills during pressure and cooldown so their weak references drain.
     static CALM: Mutex<Calm> = Mutex::new(Calm { last: 0, streak: 0 });
     let until = COOLDOWN_UNTIL.load(Relaxed);
     let available = if frame < until { 0 } else { super::placement_room() };
-    let placing = CALM.lock().unwrap_or_else(|e| e.into_inner())
+    let headroom = CALM.lock().unwrap_or_else(|e| e.into_inner())
         .room(frame, until, super::pressure_level(), available);
-    let back = super::bring_back_room().min(BACK_PER_FRAME);
-    let headroom = placing.max(back);
-    if headroom == 0 && !cfg!(feature = "diagnostics") {
-        prune(frame);
-        return;
-    }
     let candidates: Vec<_> = {
         let mut spills = SPILLS.lock().unwrap_or_else(|e| e.into_inner());
         let mut candidates = Vec::new();
@@ -210,9 +146,7 @@ pub(crate) fn mover() {
         }
         let (start, len) = copy.span();
         let bytes = len.next_multiple_of(1 << 16);
-        // Windows outside buffers are never given back, so only the
-        // placement line decides for them.
-        if bytes > room || (copy.window && bytes > placing) {
+        if bytes > room {
             #[cfg(feature = "diagnostics")]
             if let Some(p) = &mut pass {
                 p.too_large(bytes, headroom, moved);
@@ -241,7 +175,6 @@ pub(crate) fn mover() {
         p.finish(headroom, moved);
     }
     if moved != 0 {
-        MOVED[1].fetch_add(moved, Relaxed);
         tracing::debug!(frame, mib = (moved as f64) / ((1 << 20) as f64), "card memory: promoted read-only shadows");
     }
 }
@@ -463,18 +396,6 @@ pub(super) mod pressure_log {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn copies_stay_on_the_card_until_it_nears_its_budget() {
-        // The figures of a long session on an 8 GB card, in MB.
-        let f = |used: u64| crate::cardmem::Figures { budget: 6687 << 20, system: 6687 << 20, used: used << 20 };
-        assert!(f(6000).used > f(6000).target());
-        assert_eq!(give_back(&f(6000)), None, "past the target alone");
-        assert_eq!(give_back(&f(6500)), Some((5_000, 60, PER_FRAME)));
-        assert_eq!(give_back(&f(6700)), Some((2_000, 30, PER_FRAME * 2)));
-        assert_eq!(give_back(&f(6960)), Some((1_000, 15, PER_FRAME * 4)));
-        assert_eq!(give_back(&crate::cardmem::Figures { budget: 0, system: 0, used: 1 }), None);
-    }
 
     #[test]
     fn promotion_requires_cooldown_then_consecutive_calm_frames() {

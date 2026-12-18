@@ -137,7 +137,7 @@ pub(crate) struct Shadow {
     /// count of small copies asked for per frame, [`SMALL`]).
     seen: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
-    pub(crate) window: bool,
+    window: bool,
     /// `buffer` is in the card's memory and `data` maps it there
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
@@ -184,29 +184,19 @@ pub(crate) struct Shadow {
     pub(crate) place: crate::cardmem::placeline::Mark,
 }
 
-/// 64 KiB placement line size for placed heap buffers.
-const LINE_BYTES: u64 = 1 << 16;
-
-/// Lead 64 KiB lines reserved before the fed graphics heap's main buffer so
-/// 12-byte typed SRVs at any 4-byte-aligned offset (including offsets `< 128 KiB`)
-/// can be placed on an earlier line (`Shadow::on_element`).
-const FED_LEAD_LINES: u64 = 2;
-
-/// The host heap a copy's buffer is placed over, and the buffers
-/// placed in it from another 64 KiB line on ([`Shadow::on_element`]): the
+/// The host heap a copy's buffer is placed over, whole, and the buffers
+/// placed in it from a later 64 KiB line on ([`Shadow::on_element`]): the
 /// fed heap's own heap, or a loose window's heap of its own (with spare
 /// lines for the aliases, issue #266).
 struct Lines {
     heap: windows::Win32::Graphics::Direct3D12::ID3D12Heap,
-    /// Offset in `heap` where the copy's main buffer begins (multiple of 64 KiB).
-    lead: u64,
-    /// The heap's bytes visible to the copy: `lead` + the copy's buffer's.
+    /// The heap's bytes: the copy's buffer's.
     bytes: u64,
     /// Where the CPU maps the copy's buffer, when it is in card memory
     /// the CPU maps (`LARP_HEAP_DIRECT`, `crate::heapfeed`); 0 otherwise.
     mapped: usize,
-    /// By heap placement offset `from`: the buffer from `from` to `bytes`.
-    /// Made at the first view that needs the line and kept while the copy stands.
+    /// By line: the buffer from that line to the heap's end. Made at the
+    /// first view that needs the line and kept while the copy stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
 }
 
@@ -344,10 +334,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// copy, if the copy is to be there: the size is at least [`CARD_LEAST`]
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-///
-/// `back`: the mover brings a spilled copy to the card
-/// (`crate::cardmem::may_bring_back`).
-fn card_for(size: u64, back: bool, spilled: &mut bool) -> Option<ID3D12Resource> {
+fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
     let (least, most) = (CARD_LEAST, CARD_MOST);
     if size < least || size >= 1 << 30 {
         return None;
@@ -358,7 +345,7 @@ fn card_for(size: u64, back: bool, spilled: &mut bool) -> Option<ID3D12Resource>
     }
     // Only while the card has room by the layer's budget
     // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
-    if !(if back { crate::cardmem::may_bring_back(size) } else { crate::cardmem::may_place(size) }) {
+    if !crate::cardmem::may_place(size) {
         *spilled = true;
         return None;
     }
@@ -712,64 +699,6 @@ impl Pending {
     fn closed(&self, range: &(usize, usize)) -> bool {
         !self.closed.is_empty() && self.closed.contains(range)
     }
-
-    /// Parts of a new shader write still needing a snapshot, as offsets in the copy.
-    /// A closed range has no snapshot, including the range just promoted to a write.
-    fn snapshot_parts(
-        &self,
-        range: (usize, usize),
-        base: usize,
-        len: usize,
-    ) -> smallvec::SmallVec<[(usize, usize); 4]> {
-        let mut from = range.0.max(base);
-        let mut to = range.1.min(base + len);
-        let mut parts = smallvec::SmallVec::<[_; 4]>::new();
-        if from >= to {
-            return parts;
-        }
-
-        // Trim views covering either end as we go. Many views of the same
-        // heap run to its end, so only interior overlaps need storage.
-        for &(a, b) in &self.list {
-            if b <= from || a >= to || (a, b) == range || self.closed(&(a, b)) {
-                continue;
-            }
-            if a <= from {
-                from = b;
-            } else if b >= to {
-                to = a;
-            } else if let Some(hit) = parts
-                .iter_mut()
-                .rev()
-                .take(4)
-                .find(|r| a <= r.1 && b >= r.0)
-            {
-                // Coalesce nearby views without scanning a long list.
-                hit.0 = hit.0.min(a);
-                hit.1 = hit.1.max(b);
-            } else {
-                parts.push((a, b));
-            }
-            if from >= to {
-                return smallvec::SmallVec::new();
-            }
-        }
-
-        // Each sorted overlap leaves at most one gap before it. Reuse its
-        // slot for that gap, accounting for ends trimmed later in the scan.
-        parts.sort_unstable();
-        parts.retain_mut(|part| {
-            let start = from;
-            let end = part.0.min(to);
-            from = from.max(part.1);
-            *part = (start - base, end - base);
-            start < end
-        });
-        if from < to {
-            parts.push((from - base, to - base));
-        }
-        parts
-    }
 }
 
 impl std::ops::Deref for Pending {
@@ -835,15 +764,13 @@ impl Flights {
 /// that write. Each caller sets the reference itself. (The merge of a
 /// waited-for submission stores the merged stretch back into the copy.)
 fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut Vec<(usize, usize)>) {
-    // Filter directly into the caller's runs. A fragmented 64 KiB piece
-    // could otherwise need 32,768 temporary (offset, length) pairs.
-    for_each_changed_run(now, was, |a, n| {
+    for (a, n) in changed_runs(now, was) {
         let (card, title) = (&now[a..a + n], &mut title[a..a + n]);
         if title != card {
             title.copy_from_slice(card);
             runs.push((at + a, n));
         }
-    });
+    }
 }
 
 /// Stores the runs of a merge ([`merge_piece`]) into title memory: `runs`
@@ -1923,8 +1850,9 @@ pub(crate) fn merged_stats() -> [u64; 3] {
 /// The runs of bytes where `now` differs from `was` (of one length), as
 /// (offset, bytes) in order: every differing byte is in a run and no equal
 /// byte is.
-fn for_each_changed_run(now: &[u8], was: &[u8], mut visit: impl FnMut(usize, usize)) {
+fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
+    let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
         // Equal bytes, eight at a time while they last.
@@ -1941,54 +1869,9 @@ fn for_each_changed_run(now: &[u8], was: &[u8], mut visit: impl FnMut(usize, usi
         while i < n && now[i] != was[i] {
             i += 1;
         }
-        visit(first, i - first);
+        runs.push((first, i - first));
     }
-}
-
-// merge_under_writes needs the complete list before it changes the
-// reference bytes or charges the page against the remaining run budget.
-fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
-    let mut runs = Vec::new();
-    for_each_changed_run(now, was, |at, len| runs.push((at, len)));
     runs
-}
-
-#[cfg(test)]
-mod changed_run_tests {
-    use super::{changed_runs, merge_piece};
-
-    #[test]
-    fn merge_appends_only_runs_the_title_still_needs() {
-        let now = [1, 2, 0, 3, 4, 0, 5];
-        let was = [0; 7];
-        let mut title = [1, 2, 9, 3, 0, 8, 0];
-        let mut runs = vec![(0, 2)];
-
-        merge_piece(&now, &was, &mut title, 10, &mut runs);
-
-        // The first run already matches. Keep the whole second run,
-        // including its matching prefix, and leave title-only writes alone.
-        assert_eq!(title, [1, 2, 9, 3, 4, 8, 5]);
-        assert_eq!(runs, [(0, 2), (13, 2), (16, 1)]);
-        assert_eq!(changed_runs(&now, &was), [(0, 2), (3, 2), (6, 1)]);
-    }
-
-    #[test]
-    fn fragmented_piece_keeps_the_gaps_between_writes() {
-        let was = vec![0; super::PIECE];
-        let mut now = was.clone();
-        let mut title = vec![2; now.len()];
-        for byte in now.iter_mut().step_by(2) {
-            *byte = 1;
-        }
-        let mut runs = Vec::new();
-        merge_piece(&now, &was, &mut title, 0, &mut runs);
-        assert_eq!(runs.len(), now.len() / 2);
-        for (i, run) in runs.into_iter().enumerate() {
-            assert_eq!(run, (2 * i, 1));
-            assert_eq!(title[2 * i..2 * i + 2], [1, 2]);
-        }
-    }
 }
 
 /// Host copies alive (also those only a list, a descriptor pass or a
@@ -2176,48 +2059,19 @@ pub(crate) fn window_use() -> [u64; 7] {
 ///
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
-/// The idle timeout for a loose window: the RAM-based one
-/// (`crate::host::ram_idle_ms`, 10 s while the PC has memory to spare),
-/// tightened for a window whose copy is on the card while the card is past
-/// its target (2 s) or past its budget (1 s): idle card bytes are the
-/// overflow, and a re-ask re-streams them.
-/// (Adapted from skuza-oss/vodka #975.)
-fn effective_idle_ms(ram_ms: u64, on_card: bool, vram_over_target: bool, vram_over_budget: bool) -> u64 {
-    if on_card {
-        if vram_over_budget {
-            return ram_ms.min(1_000);
-        }
-        if vram_over_target {
-            return ram_ms.min(2_000);
-        }
-    }
-    ram_ms
-}
-
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
-    let (over_target, over_budget) =
-        crate::cardmem::figures().map_or((false, false), |f| (f.used > f.target(), f.used > f.budget));
     let_go_idle_with(
         &LOOSE,
         &CARDED,
         crate::host::sample_shadow_ram,
         |s, idle_ms| {
             // A window of memory the GPU owns holds its bytes alone: kept.
-            !s.owned
-                && crate::host::long_ago(
-                    s.used.load(Ordering::Relaxed),
-                    effective_idle_ms(idle_ms, s.card.is_some() || s.mapped, over_target, over_budget),
-                    IDLE_FRAMES,
-                )
+            !s.owned && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
         },
         |s, idle_ms| {
             !s.owned
-                && crate::host::long_ago(
-                    s.used.load(Ordering::Relaxed),
-                    effective_idle_ms(idle_ms, s.card.is_some() || s.mapped, over_target, over_budget),
-                    IDLE_FRAMES,
-                )
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
                 && crate::host::references(&s.buffer) == 1
                 // An off-grid descriptor can keep just an alias alive.
                 && s.lines.as_ref().is_none_or(|lines| {
@@ -2749,21 +2603,19 @@ impl Shadow {
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
-        let size = len.next_multiple_of(LINE_BYTES);
-        let lead = FED_LEAD_LINES * LINE_BYTES;
-        let heap_bytes = lead.checked_add(size)?;
+        let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         // `LARP_HEAP_DIRECT=1` (opt-in, default off): in card memory the CPU
         // maps, announcements written in place (`crate::heapfeed`); else, or
         // where that cannot be had, the card's own memory fed through the
         // copy queue.
         let mapped = crate::heapfeed::direct_wanted()
-            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, lead, size))
+            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size))
             .flatten();
         let (buffer, heap, mapped) = match mapped {
             Some((buffer, heap, data)) => (buffer, heap, data as usize),
             None => {
-                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, lead, size)?;
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
                 (buffer, heap, 0)
             }
         };
@@ -2773,13 +2625,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines {
-            heap,
-            lead,
-            bytes: heap_bytes,
-            made: Mutex::new(Vec::new()),
-            mapped,
-        });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
     }
 
@@ -2822,22 +2668,31 @@ impl Shadow {
     /// within one submission: the host is taken to read a buffer's bytes
     /// where they lie.
     ///
-    /// With `FED_LEAD_LINES` (2 × 64 KiB = 128 KiB) of lead space before the
-    /// fed heap's main buffer (`65,536 mod 12 = 4`), any 4-byte-aligned
-    /// 12-byte view—including offsets in the copy's first 128 KiB—lands on an
-    /// element of either the 1st or 2nd lead line without ever reading the
-    /// lead padding. Loose windows carry a heap of their own with the same
-    /// forward alias lines ([`window_mirror`], issue #266). Any other copy
-    /// without one is a buffer of its own with no heap to place in: its views
-    /// off its elements are left null. Unordered views off an element are not
+    /// A view in the heap's first line (or its first two, where its bytes
+    /// lie 8 past an element) has no line below it to start from, and is
+    /// left null. Loose windows carry a heap of their own with the same
+    /// alias lines ([`window_mirror`], issue #266). Any other copy without
+    /// one is a buffer of its own with no heap to place in: its views off
+    /// its elements are left null. Unordered views off an element are not
     /// made here at all (`crate::descriptor::host` `buffer_uav`).
     pub(crate) fn on_element(&self, address: u64, element: u64) -> Option<(ID3D12Resource, u64, u64)> {
         let lines = self.lines.as_ref()?;
+        if element == 0 {
+            return None;
+        }
         let offset = address.checked_sub(self.start)?;
-        let (from, rel_offset, bytes) = element_grid_line(lines.lead, lines.bytes, offset, element)?;
+        let line = 1u64 << 16;
+        // 65,536 mod `element` repeats within `element` lines; line 0 is the
+        // copy's own buffer.
+        let k = (1..element).find(|&k| k * line <= offset && (offset - k * line).is_multiple_of(element))?;
+        let from = k * line;
+        if from >= lines.bytes {
+            return None;
+        }
+        let bytes = lines.bytes - from;
         let mut made = lines.made.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buffer) = made.iter().find(|m| m.0 == from) {
-            return Some((buffer.1.clone(), rel_offset, bytes));
+        if let Some(buffer) = made.iter().find(|m| m.0 == k) {
+            return Some((buffer.1.clone(), offset - from, bytes));
         }
         let buffer = host()?.uav_buffer_from(&lines.heap, from, bytes)?;
         crate::host::name(&buffer, || {
@@ -2852,8 +2707,8 @@ impl Shadow {
         if self.fed {
             note_fed_element_alias();
         }
-        made.push((from, buffer.clone()));
-        Some((buffer, rel_offset, bytes))
+        made.push((k, buffer.clone()));
+        Some((buffer, offset - from, bytes))
     }
 
     /// Whether this is the fed heap ([`Shadow::fed_copy`]).
@@ -3055,7 +2910,32 @@ impl Shadow {
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let parts = pending.snapshot_parts(range, self.start as usize, self.len as usize);
+        let mut parts = vec![self.inside(address, len)];
+        for &(a, e) in pending.iter() {
+            // (Most declared ranges lie elsewhere in the copy. A closed
+            // range has no bytes in the snapshot.)
+            if e <= address || a >= address + len || (a, e) == range || pending.closed(&(a, e)) {
+                continue;
+            }
+            let (a, e) = self.inside(a, e - a);
+            let mut rest = Vec::with_capacity(parts.len() + 1);
+            for (from, to) in parts {
+                if e <= from || a >= to {
+                    rest.push((from, to));
+                    continue;
+                }
+                if from < a {
+                    rest.push((from, a));
+                }
+                if e < to {
+                    rest.push((e, to));
+                }
+            }
+            parts = rest;
+            if parts.is_empty() {
+                break;
+            }
+        }
         pending.push(range);
         self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
@@ -5836,32 +5716,15 @@ fn host_ram_floor_preserves_promotion_rollback_and_card_budget_fallback() {
     assert_eq!(spilled, Some((42, None)));
 }
 
-/// How [`mirrored_with`] places a new mirror.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlaceMode {
-    /// In the PC's memory, and on the card too where it fits.
-    Any,
-    /// On the card, or not at all (a promotion keeps its old copy then).
-    CardOnly,
-    /// In the PC's memory alone (`card_for` never asked), marked spilled so
-    /// the per-frame mover may promote it back when the card has room (a
-    /// demotion under VRAM pressure, [`demote_cold`]).
-    SharedOnly,
-}
-
-fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
-    mirrored_with(start, len, if card_only { PlaceMode::CardOnly } else { PlaceMode::Any })
-}
-
 /// A mirrored copy of the title buffer `[start, start + len)`: a buffer in
 /// the PC's memory of its size on 64 KiB (views ending in the buffer's last
 /// 256 bytes fit; shaders write some buffers, so not upload memory), and,
 /// for a big one with `cards`, a buffer in the card's memory that shaders
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
-fn mirrored_with(start: u64, len: u64, mode: PlaceMode) -> Option<Shadow> {
+fn mirrored(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
     let host = host()?;
-    let mut spilled = mode == PlaceMode::SharedOnly;
+    let mut spilled = false;
     let mut slab = None;
     let make_host = || {
         let placed = crate::ownedslab::shadow_buffer(size, true).and_then(|(buffer, place)| {
@@ -5878,10 +5741,10 @@ fn mirrored_with(start: u64, len: u64, mode: PlaceMode) -> Option<Shadow> {
         placed.or_else(|| host.shared_buffer(crate::hostmem::Pool::Copies, size))
     };
     let ((buffer, data), on_card) = mirror_buffers(
-        mode == PlaceMode::CardOnly,
-        mode != PlaceMode::SharedOnly && crate::host::shadow_ram_ok(),
+        card_only,
+        crate::host::shadow_ram_ok(),
         make_host,
-        || card_for(size, mode == PlaceMode::CardOnly, &mut spilled),
+        || card_for(size, &mut spilled),
         || {
             CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         },
@@ -6024,14 +5887,6 @@ fn cover(windows: impl Iterator<Item = (u64, u64)>) -> u64 {
 
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = RwLock::new(BTreeMap::new());
-
-/// How many copies of title memory outside buffers ([`LOOSE`]) are alive
-/// now, for the card memory summary in every build: a slot that shows one
-/// keeps it, so a long run's lines show whether they pile up.
-pub(crate) fn loose_windows() -> usize {
-    LOOSE.read().unwrap_or_else(|e| e.into_inner()).len()
-}
-
 // WINDOW is a grid size, not a maximum. Publication raises this high-water
 // mark under LOOSE.write before readers can observe the new window.
 static LONGEST_WINDOW: AtomicU64 = AtomicU64::new(WINDOW);
@@ -6316,7 +6171,6 @@ fn heap_window_buffer(start: u64, len: u64) -> Option<(ID3D12Resource, *mut u8, 
     crate::host::MADE[3].fetch_add(size, Ordering::Relaxed);
     let lines = Lines {
         heap,
-        lead: 0,
         // The copy's own bytes: aliases past them would read the spare
         // lines, never the copy (as the fed heap's: no undefined bytes).
         bytes: size,
@@ -6408,79 +6262,6 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     old.place.promoted();
     crate::host::retire(old);
     true
-}
-
-/// Demotes cold CPU-mirrored `CARDED` shadows back to system-RAM `Shared`
-/// copies while the card is past its target, freeing up to `budget_bytes`
-/// per call. Called under the submission lock before planning any new
-/// flight, as [`place_move`] is. A demoted copy re-syncs from title memory
-/// on its next ask, as a promoted one does, and is noted back with the
-/// spills so the mover promotes it again when the card has room and it is
-/// asked for. Only a copy nothing has asked for in a while, with no shader
-/// writes in flight to copy back, is demoted: its card bytes say nothing
-/// the title's memory does not.
-/// (Adapted from skuza-oss/vodka #975.)
-pub(crate) fn demote_cold(budget_bytes: u64, idle_ms: u64, idle_frames: u64) -> u64 {
-    if budget_bytes == 0 {
-        return 0;
-    }
-    let mut candidates: Vec<(u64, Arc<Shadow>)> = {
-        let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out = Vec::new();
-        carded.retain(|weak| {
-            let Some(s) = weak.upgrade() else { return false };
-            if !s.owned && !s.window && s.card.is_some() {
-                let used = s.used.load(Ordering::Relaxed);
-                if !s.writes_pending() && crate::host::long_ago(used, idle_ms, idle_frames) {
-                    out.push((used, s));
-                }
-            }
-            true
-        });
-        out
-    };
-    if candidates.is_empty() {
-        return 0;
-    }
-    // Coldest shadows first (the stamp is frames over tenths: monotonic for
-    // the sort's purpose).
-    candidates.sort_by_key(|(used, _)| *used);
-
-    let mut freed = 0u64;
-    for (_, copy) in candidates {
-        if freed >= budget_bytes {
-            break;
-        }
-        let (start, len) = copy.span();
-        let bytes = len.next_multiple_of(1 << 16);
-        if crate::host::flights_write(start as usize, (start + len) as usize) || copy.writes_pending() {
-            continue;
-        }
-        let Some(replacement) = mirrored_with(start, len, PlaceMode::SharedOnly) else {
-            continue;
-        };
-        let replacement = Arc::new(replacement);
-        let old = {
-            let mut map = buffers_mut();
-            let Some(entry) = map
-                .range_mut((start, 0)..=(start, usize::MAX))
-                .map(|(_, entry)| entry)
-                .find(|entry| entry.shadow.as_ref().is_some_and(|shadow| Arc::ptr_eq(shadow, &copy)))
-            else {
-                continue;
-            };
-            if copy.writes_pending() || !crate::host::long_ago(copy.used.load(Ordering::Relaxed), idle_ms, idle_frames) {
-                continue;
-            }
-            let old = entry.shadow.replace(replacement.clone()).expect("matched the old shadow");
-            crate::descriptor::stage::changed(start, entry.end);
-            old
-        };
-        crate::cardmem::placeline::note(&replacement);
-        crate::host::retire(old);
-        freed += bytes;
-    }
-    freed
 }
 
 /// For device-removed reports: the copy of title memory whose host range
@@ -6627,18 +6408,6 @@ mod idle_sweep_tests {
         );
         assert!(carded.lock().unwrap().is_empty());
         assert_eq!(loose.read().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn vram_pressure_tightens_idle_timeout_for_card_resident_windows() {
-        assert_eq!(effective_idle_ms(10_000, false, false, false), 10_000);
-        assert_eq!(effective_idle_ms(10_000, false, true, true), 10_000);
-        assert_eq!(effective_idle_ms(10_000, true, false, false), 10_000);
-        assert_eq!(effective_idle_ms(10_000, true, true, false), 2_000);
-        assert_eq!(effective_idle_ms(10_000, true, true, true), 1_000);
-        // Never loosens beyond a tight RAM timeout.
-        assert_eq!(effective_idle_ms(1_500, true, true, false), 1_500);
-        assert_eq!(effective_idle_ms(1_500, true, true, true), 1_000);
     }
 }
 
@@ -7256,50 +7025,6 @@ mod snapshot_pool_tests {
     use super::*;
 
     #[test]
-    fn snapshot_parts_skip_prior_writes_but_include_closed_ranges() {
-        let mut pending = Pending::default();
-        let range = (90, 180);
-        // The same range was closed, then promoted to a shader write.
-        pending.push(range);
-        pending.push((115, 165));
-        pending.closed.insert((115, 165));
-        assert_eq!(
-            pending.snapshot_parts(range, 100, 70).as_slice(),
-            &[(0, 70)]
-        );
-
-        // Out of order, nested, touching, then both ends trimmed across
-        // earlier ranges. The result is relative to the copy at 100.
-        for prior in [
-            (150, 160),
-            (110, 115),
-            (145, 150),
-            (130, 135),
-            (131, 134),
-            (120, 125),
-            (140, 142),
-            (146, 151),
-            (80, 113),
-            (153, 190),
-        ] {
-            pending.push(prior);
-        }
-        assert_eq!(
-            pending.snapshot_parts(range, 100, 70).as_slice(),
-            &[(15, 20), (25, 30), (35, 40), (42, 45)]
-        );
-        // Reversing the declarations changes which overlaps are trimmed first.
-        pending.list.reverse();
-        assert_eq!(
-            pending.snapshot_parts(range, 100, 70).as_slice(),
-            &[(15, 20), (25, 30), (35, 40), (42, 45)]
-        );
-        assert!(pending.snapshot_parts((80, 100), 100, 70).is_empty());
-        pending.push((99, 171));
-        assert!(pending.snapshot_parts(range, 100, 70).is_empty());
-    }
-
-    #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {
         let _drain = std::mem::take(&mut *POOL.lock().unwrap_or_else(|e| e.into_inner()));
         give_back(Vec::with_capacity(SNAPSHOT_POOL_KEPT + 4096));
@@ -7869,78 +7594,5 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
-    }
-}
-
-/// Computes `(heap_from, rel_offset, view_bytes)` for a placed buffer on a
-/// 64 KiB line of `heap` such that `lead + offset - heap_from` is a multiple of
-/// `element`, preferring the `lead` lines before the copy's main buffer.
-fn element_grid_line(lead: u64, heap_bytes: u64, offset: u64, element: u64) -> Option<(u64, u64, u64)> {
-    if element == 0 {
-        return None;
-    }
-    let heap_pos = lead.checked_add(offset)?;
-    if heap_pos >= heap_bytes {
-        return None;
-    }
-    let lead_lines = lead / LINE_BYTES;
-    if let Some(back) = (1..=lead_lines).find(|&b| (heap_pos - (lead - b * LINE_BYTES)).is_multiple_of(element)) {
-        let from = lead - back * LINE_BYTES;
-        return Some((from, heap_pos - from, heap_bytes - from));
-    }
-    let k = (1..element).find(|&k| {
-        k.checked_mul(LINE_BYTES)
-            .and_then(|d| lead.checked_add(d))
-            .is_some_and(|from| from <= heap_pos && from < heap_bytes && (heap_pos - from).is_multiple_of(element))
-    })?;
-    let from = lead + k * LINE_BYTES;
-    Some((from, heap_pos - from, heap_bytes - from))
-}
-
-#[cfg(test)]
-mod element_grid_tests {
-    use super::*;
-
-    #[test]
-    fn element_grid_line_handles_low_unaligned_element_12_offsets() {
-        let lead = FED_LEAD_LINES * LINE_BYTES;
-        let copy_size = 0xae0_0000; // 174 MiB, typical fed heap size
-        let heap_bytes = lead + copy_size;
-
-        // Every 4-byte-aligned offset from #266 and live v0.7.1 logs (incl. 78176 < 128 KiB).
-        for offset in [4u64, 8, 16720, 18880, 20624, 36800, 42400, 46832, 78176, 86000, 92816] {
-            let (from, rel, view_bytes) = element_grid_line(lead, heap_bytes, offset, 12)
-                .unwrap_or_else(|| panic!("expected element=12 grid line for offset={offset}"));
-            assert_eq!(from % LINE_BYTES, 0);
-            assert!(from < lead, "expected lead line for offset={offset}, got from={from:#x}");
-            assert_eq!(from + rel, lead + offset);
-            assert_eq!(rel % 12, 0);
-            assert_eq!(from + view_bytes, heap_bytes);
-            assert!(rel < view_bytes);
-        }
-
-        // Non-4-byte-aligned offset and zero element return None.
-        assert_eq!(element_grid_line(lead, heap_bytes, 2, 12), None);
-        assert_eq!(element_grid_line(lead, heap_bytes, 16720, 0), None);
-        // Out-of-bounds offset returns None.
-        assert_eq!(element_grid_line(lead, heap_bytes, copy_size, 12), None);
-
-        // Larger element size that needs >2 lines falls back to forward lines when offset is high enough.
-        let (from, rel, _) =
-            element_grid_line(lead, heap_bytes, 4 * LINE_BYTES + 8, 20).expect("forward line for element=20");
-        assert!(from > lead);
-        assert_eq!(from + rel, lead + 4 * LINE_BYTES + 8);
-        assert_eq!(rel % 20, 0);
-
-        // Loose window (`lead = 0`) keeps forward-line behavior: offsets needing a line
-        // below line 1/2 (such as 4 and 78176 from v0.7.1 logs) return None; higher ones succeed.
-        assert_eq!(element_grid_line(0, 0x40_0000, 4, 12), None);
-        assert_eq!(element_grid_line(0, 0x40_0000, 78176, 12), None);
-        let (from, rel, view_bytes) =
-            element_grid_line(0, 0x40_0000, 2 * LINE_BYTES + 78176, 12).expect("forward line for lead=0");
-        assert_eq!(from, LINE_BYTES);
-        assert_eq!(from + rel, 2 * LINE_BYTES + 78176);
-        assert_eq!(rel % 12, 0);
-        assert_eq!(from + view_bytes, 0x40_0000);
     }
 }

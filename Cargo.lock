@@ -355,7 +355,6 @@ dependencies = [
  "larp-core",
  "larp-tracy",
  "tracing",
- "windows-sys",
 ]
 
 [[package]]

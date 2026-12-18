@@ -401,13 +401,6 @@ static IDLE: std::sync::Mutex<IdlePool> = std::sync::Mutex::new(IdlePool::new())
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// How many host lists are kept idle now, for the card memory summary: each
-/// keeps its constants, budget and argument buffers (`Pool::Bind`).
-pub(crate) fn idle_lists() -> usize {
-    let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    idle.lists[0].len() + idle.lists[1].len()
-}
-
 /// The most host lists kept idle, and the most upload memory they may keep
 /// between them (a list keeps no scratch chunks over a reset). The count is
 /// above what a frame's flights hold at once, not a budget: a list dropped
@@ -618,7 +611,6 @@ impl Drop for HostLease {
         } else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
-            return;
         }
     }
 }
@@ -1156,7 +1148,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.taken = false;
         list.worked = false;
         list.syncs = 0;
-    };
+    }
     with_state(this, |host, state| {
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
@@ -3334,10 +3326,8 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
 mod thin;
+pub use thin::{set_stream_topology, update_dstorage_pressure};
 pub(crate) use thin::{DetileQueued, WorkerSlot, pack_owner, unpack_owner};
-pub use thin::{
-    set_stream_topology, stream_enabled as dstorage_pressure_enabled, update_dstorage_pressure,
-};
 
 /// Configured Windows priority of the list translators, without starting them.
 pub fn translator_priority() -> i32 {

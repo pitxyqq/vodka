@@ -485,121 +485,6 @@ mod tests {
     }
 
     #[test]
-    fn mirror_helper_checks_reject_changed_entries_and_jump_targets() {
-        for helper in [MIRROR_UPLOAD, MIRROR_NOTIFY] {
-            let check = LIGHT_2WAY_TARGET_CHECKS.iter().find(|c| c.rva == helper.rva).unwrap();
-            let local = ByteCheck { rva: 0, ..*check };
-            let mut image = helper.expected.to_vec();
-            let verify = |bytes: &[u8]| {
-                assert_eq!(bytes.len(), local.expected.len());
-                // SAFETY: the fixture maps the entire wrapper at offset zero.
-                unsafe { verify_byte_checks(bytes.as_ptr() as usize, &[local]) }
-            };
-            verify(&image).unwrap();
-            for i in [0, image.len() - 1] {
-                image[i] ^= 1;
-                assert!(verify(&image).unwrap_err().contains(helper.name));
-                image[i] ^= 1;
-            }
-        }
-    }
-
-    #[test]
-    fn mirror_weights_are_copied_once_for_the_current_split() {
-        for role in [1, 4] {
-            let mut src = std::array::from_fn::<u8, MIRROR_BYTES, _>(|i| i as u8);
-            let original = src;
-            let mut pending = MirrorWeights::capture(role, 23, 9, &src);
-            src.fill(0);
-            let weights = MirrorWeights::take_for(&mut pending, 23).unwrap();
-            assert_eq!(weights.id, 9);
-            assert_eq!(weights.bytes, original);
-            assert!(MirrorWeights::take_for(&mut pending, 23).is_none());
-
-            // B skipped the mirror block last frame. Never reuse the old taps.
-            let mut skipped = Some(weights);
-            assert!(MirrorWeights::take_for(&mut skipped, 24).is_none());
-        }
-        let data = [0; MIRROR_BYTES];
-        for role in [0, 2, 3] {
-            assert!(MirrorWeights::capture(role, 23, 9, &data).is_none());
-        }
-        assert!(MirrorWeights::capture(1, 23, 0, &data).is_none());
-        assert!(MirrorWeights::capture(1, 23, u32::MAX, &data).is_none());
-        assert!(MirrorWeights::capture(1, 23, 9, &data[..47]).is_none());
-    }
-
-    // Both this test and the lighting injection fixture reset LIGHT_SYNC.
-    static LIGHT_SPLIT_TEST: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn mirror_weights_survive_an_unsplit_frame_while_b_is_pending() {
-        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
-        let in_flight = AtomicU32::new(0);
-        let two = LIGHT_PART_A | LIGHT_PART_B;
-        let three = two | LIGHT_PART_C;
-        for (role, mask) in [(1, two), (1, three), (4, three | LIGHT_PART_A2)] {
-            assert!(claim_split_set(&in_flight, mask));
-            let epoch = light_sync_reset();
-            TLS_LIGHT_EPOCH.set(epoch);
-            TLS_LIGHT_ROLE.set(role);
-            record_mirror_weights(role, 9, &[role; MIRROR_BYTES]);
-            light_signal_past_46();
-            assert!(take_mirror_weights().is_none(), "only B may consume the weights");
-            release_split_part(&in_flight, mask & !LIGHT_PART_B);
-
-            // Delay B until the next frame has tried to split and uploaded
-            // different weights on the unsplit path (role 0).
-            assert!(!claim_split_set(&in_flight, mask));
-            TLS_LIGHT_ROLE.set(0);
-            record_mirror_weights(0, 10, &[0xFF; MIRROR_BYTES]);
-            let b = std::thread::spawn(move || {
-                TLS_LIGHT_ROLE.set(2);
-                TLS_LIGHT_EPOCH.set(epoch);
-                let first = take_mirror_weights().unwrap();
-                assert!(take_mirror_weights().is_none());
-                first
-            });
-            let weights = b.join().unwrap();
-            assert_eq!(weights.id, 9);
-            assert_eq!(weights.bytes, [role; MIRROR_BYTES]);
-            release_split_part(&in_flight, LIGHT_PART_B);
-        }
-    }
-
-    #[test]
-    fn mirror_weights_reupload_and_notify_the_consuming_context() {
-        extern "system" fn upload(ctx: usize, id: u32, src: *const u8, size: usize) -> usize {
-            // SAFETY: the fixture reserves the first 64 bytes for the call trace.
-            unsafe {
-                (ctx as *mut u32).write(id);
-                if size == MIRROR_BYTES {
-                    std::ptr::copy_nonoverlapping(src, (ctx + 16) as *mut u8, size);
-                }
-            }
-            ctx + 16
-        }
-
-        extern "system" fn notify(ctx: usize, id: u32, data: usize) {
-            // SAFETY: as in upload, the trace is in the fixture's first 64 bytes.
-            unsafe {
-                ((ctx + 4) as *mut u32).write(id);
-                ((ctx + 8) as *mut usize).write(data);
-            }
-        }
-
-        let mut context = vec![u64::MAX; 0x7100 / 8];
-        let ctx = context.as_mut_ptr() as usize;
-        let weights = MirrorWeights::capture(4, 23, 9, &[0xAB; MIRROR_BYTES]).unwrap();
-        // SAFETY: context covers the slot flags and is live throughout both calls.
-        unsafe { weights.bind(ctx, upload, notify) };
-        assert_eq!(context[0], 9 | (9 << 32));
-        assert_eq!(context[1], (ctx + 16) as u64);
-        assert_eq!(&context[2..8], &[0xABAB_ABAB_ABAB_ABAB; 6]);
-        assert_eq!(context[0x70C0 / 8], 0xFFFF_0000_FFFF_FFFF);
-    }
-
-    #[test]
     fn retail_call_site_displacements_resolve_to_expected_targets() {
         let target_of = |site: CallSitePatch| -> usize {
             assert_eq!(site.expected[0], 0xE8, "{} must be E8 call rel32", site.name);
@@ -612,7 +497,6 @@ mod tests {
         assert_eq!(target_of(SITE_EXEC), 0x043C_4370);
         assert_eq!(target_of(SITE_LIGHT_3F), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_5120), 0x050C_CB70);
-        assert_eq!(target_of(SITE_MIRROR_WEIGHTS), MIRROR_UPLOAD.rva);
         assert_eq!(target_of(SITE_LIGHT_47), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_48), 0x0036_9A50);
         assert_eq!(target_of(SITE_LIGHT_49), 0x0036_9A50);
@@ -1017,7 +901,6 @@ mod tests {
 
     #[test]
     fn lighting_split_tracks_exact_source_instance_and_waits_for_drain() {
-        let _guard = LIGHT_SPLIT_TEST.lock().unwrap();
         let base = 0x10_0000_0000usize;
         let light_fn = base + 0x015B_4AA0;
         let others: Vec<_> = (0..3).map(|n| fake_phase(0, base + 0x100 * n, 40 + n as u32)).collect();
@@ -1027,7 +910,7 @@ mod tests {
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
         let list = FakeList::new(&ring);
-        assert_eq!(inject_lighting_split_inner(list.addr(), base, true), (true, false, false));
+        assert_eq!(inject_lighting_split(list.addr(), base), (true, false, false));
         assert_eq!(list.ring(), [ring[0], ring[1], PART_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert_eq!(LIGHT_IN_FLIGHT.load(Ordering::Acquire), LIGHT_PART_A | LIGHT_PART_B);
@@ -1049,13 +932,13 @@ mod tests {
         // and its ring is left alone.
         release_split_part(&LIGHT_IN_FLIGHT, LIGHT_PART_A);
         let next = FakeList::new(&ring);
-        assert_eq!(inject_lighting_split_inner(next.addr(), base, true), (false, false, false));
+        assert_eq!(inject_lighting_split(next.addr(), base), (false, false, false));
         assert_eq!(next.ring(), ring);
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), 0);
 
         // Drained: the next frame splits again.
         release_split_part(&LIGHT_IN_FLIGHT, LIGHT_PART_B);
-        assert_eq!(inject_lighting_split_inner(next.addr(), base, true), (true, false, false));
+        assert_eq!(inject_lighting_split(next.addr(), base), (true, false, false));
         assert_eq!(LIGHT_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert!(take_split_source(&LIGHT_SRC_PHASE, at(&first)));
         LIGHT_IN_FLIGHT.store(0, Ordering::Release);
@@ -1072,7 +955,7 @@ mod tests {
         let ring = [at(&others[0]), at(&first), at(&others[1]), at(&dup), at(&others[2])];
 
         let list = FakeList::new(&ring);
-        assert!(inject_p11_split_inner(list.addr(), base, true));
+        assert!(inject_p11_split(list.addr(), base));
         assert_eq!(list.ring(), [ring[0], ring[1], P11_B_PHASE.addr(), ring[2], ring[3], ring[4]]);
         assert_eq!(P11_SRC_PHASE.load(Ordering::Acquire), at(&first));
         assert_eq!(P11_IN_FLIGHT.load(Ordering::Acquire), P11_PART_A | P11_PART_B);
@@ -1085,11 +968,11 @@ mod tests {
         // P11 Part B still in flight: no reuse of `P11_B_PHASE` this frame.
         release_split_part(&P11_IN_FLIGHT, P11_PART_A);
         let next = FakeList::new(&ring);
-        assert!(!inject_p11_split_inner(next.addr(), base, true));
+        assert!(!inject_p11_split(next.addr(), base));
         assert_eq!(next.ring(), ring);
 
         release_split_part(&P11_IN_FLIGHT, P11_PART_B);
-        assert!(inject_p11_split_inner(next.addr(), base, true));
+        assert!(inject_p11_split(next.addr(), base));
         assert!(take_split_source(&P11_SRC_PHASE, at(&first)));
         P11_IN_FLIGHT.store(0, Ordering::Release);
     }
@@ -1690,8 +1573,6 @@ const FREE_PHASE_CHECKS: [ByteCheck; 2] = [
 
 const SITE_LIGHT_3F: CallSitePatch = CallSitePatch { name: "light_at_3f", rva: 0x015B_4B71, expected: [0xE8, 0xDA, 0x4E, 0xDB, 0xFE] };
 const SITE_LIGHT_5120: CallSitePatch = CallSitePatch { name: "light_at_5120", rva: 0x015B_5120, expected: [0xE8, 0x4B, 0x7A, 0xB1, 0x03] };
-const SITE_MIRROR_WEIGHTS: CallSitePatch =
-    CallSitePatch { name: "mirror_weights", rva: 0x025E_852E, expected: [0xE8, 0x2D, 0x4F, 0x85, 0x02] };
 const SITE_LIGHT_47: CallSitePatch = CallSitePatch { name: "light_at_47", rva: 0x015B_58AE, expected: [0xE8, 0x9D, 0x41, 0xDB, 0xFE] };
 const SITE_LIGHT_48: CallSitePatch = CallSitePatch { name: "light_at_48", rva: 0x015B_5C14, expected: [0xE8, 0x37, 0x3E, 0xDB, 0xFE] };
 const SITE_LIGHT_49: CallSitePatch = CallSitePatch { name: "light_at_49", rva: 0x015B_5C66, expected: [0xE8, 0xE5, 0x3D, 0xDB, 0xFE] };
@@ -1699,35 +1580,7 @@ const SITE_LIGHT_49B: CallSitePatch = CallSitePatch { name: "light_at_49b", rva:
 const SITE_LIGHT_63B4: CallSitePatch = CallSitePatch { name: "light_at_63b4", rva: 0x015B_63B4, expected: [0xE8, 0x27, 0xBF, 0xD1, 0x03] };
 const SITE_LIGHT_4E: CallSitePatch = CallSitePatch { name: "light_at_4e", rva: 0x015B_644A, expected: [0xE8, 0x01, 0x36, 0xDB, 0xFE] };
 
-// Both mirror helpers are short wrappers. Check each entire entry, including
-// the final jump, before installing any part of the lighting split.
-const MIRROR_UPLOAD: ByteCheck = ByteCheck {
-    name: "mirror weights upload", rva: 0x04E3_D460,
-    expected: &[0x48, 0x81, 0xC1, 0x80, 0x27, 0x01, 0x00, 0xE9, 0x54, 0xA4, 0x1F, 0xFB],
-};
-const MIRROR_NOTIFY: ByteCheck = ByteCheck {
-    name: "mirror weights notify", rva: 0x04DA_8E20,
-    expected: &[0x0F, 0xB7, 0xD2, 0x41, 0xB1, 0x01, 0xC1, 0xEA, 0x02, 0xE9, 0xE2, 0xDC, 0x25, 0xFB],
-};
-const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 6] = [
-    MIRROR_UPLOAD,
-    MIRROR_NOTIFY,
-    // The title uploads the 48-byte mirror constants from the stack, then
-    // notifies the context with the returned pointer and clears its slot flag.
-    ByteCheck {
-        name: "mirror weights upload arguments", rva: 0x025E_851B,
-        expected: &[
-            0x4C, 0x8D, 0x44, 0x24, 0x20, 0x41, 0xB9, 0x30, 0x00, 0x00, 0x00,
-            0x89, 0xF2, 0xC1, 0xEB, 0x02, 0x48, 0x89, 0xF9,
-        ],
-    },
-    ByteCheck {
-        name: "mirror weights notify and clear", rva: 0x025E_8533,
-        expected: &[
-            0x48, 0x89, 0xF9, 0x89, 0xF2, 0x49, 0x89, 0xC0, 0xE8, 0xE0, 0x08, 0x7C, 0x02,
-            0x66, 0xC7, 0x84, 0x5F, 0xC0, 0x70, 0x00, 0x00, 0x00, 0x00,
-        ],
-    },
+const LIGHT_2WAY_TARGET_CHECKS: [ByteCheck; 2] = [
     ByteCheck { name: "lighting body", rva: 0x015B_4AB0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54] },
     ByteCheck { name: "lighting epilog", rva: 0x015B_6D84, expected: &[0xE8, 0xF7, 0x65, 0xA7, 0x00, 0xE8, 0xD2, 0xD3, 0xA4, 0x03] },
 ];
@@ -1885,22 +1738,7 @@ const LIGHT_4WAY_TARGET_CHECKS: [ByteCheck; 5] = [
 
 const SITE_P11_58: CallSitePatch = CallSitePatch { name: "p11_at_58", rva: 0x0125_8B62, expected: [0xE8, 0xE9, 0x0E, 0x11, 0xFF] };
 const SITE_P11_6D: CallSitePatch = CallSitePatch { name: "p11_at_6d", rva: 0x0125_90BA, expected: [0xE8, 0x91, 0x09, 0x11, 0xFF] };
-const P11_TARGET_CHECKS: [ByteCheck; 7] = [
-    // Part B's scene colour UAV request (`p11_track_scene_uav`): the UAV
-    // getter, the tracker, and the title's own request in B
-    // (0x1259248..0x1259295) whose arguments it copies.
-    ByteCheck { name: "p11 scene UAV getter", rva: 0x0542_5710, expected: &[0x48, 0x8B, 0x05, 0x41, 0x04, 0x24, 0x02, 0xC3] },
-    ByteCheck { name: "p11 track request", rva: 0x04DB_CE00, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53] },
-    ByteCheck {
-        name: "p11 scene UAV request",
-        rva: 0x0125_9248,
-        expected: &[
-            0x49, 0x8B, 0x3F, 0xE8, 0xC0, 0xC4, 0x1C, 0x04, 0x48, 0x85, 0xC0, 0x74, 0x40, 0x4C, 0x8B, 0x40, 0x08, 0x41, 0x0F, 0xB7, 0x48, 0x12, 0xFF,
-            0xC9, 0x66, 0x3B, 0x0D, 0x51, 0xA8, 0x6E, 0x09, 0x73, 0x2C, 0x0F, 0xB7, 0x48, 0x16, 0x4C, 0x8D, 0x4C, 0x24, 0x48, 0xB2, 0x01, 0x66, 0x41,
-            0x89, 0x49, 0x04, 0x48, 0x89, 0xF9, 0x8B, 0x40, 0x12, 0x41, 0x89, 0x01, 0xC6, 0x87, 0xA4, 0x21, 0x01, 0x00, 0x01, 0x66, 0xC7, 0x44, 0x24,
-            0x20, 0x05, 0x01, 0xE8, 0x6B, 0x3B, 0xB6, 0x03,
-        ],
-    },
+const P11_TARGET_CHECKS: [ByteCheck; 4] = [
     ByteCheck { name: "p11 body", rva: 0x0125_8AE0, expected: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57] },
     ByteCheck { name: "p11 0x6d target", rva: 0x0125_90B2, expected: &[0x49, 0x8B, 0x0F, 0xBA, 0x6D, 0x00, 0x00, 0x00] },
     ByteCheck { name: "p11 epilog", rva: 0x0125_9375, expected: &[0x48, 0x89, 0xF1, 0xBA, 0xCA, 0x33, 0x36, 0x2F] },
@@ -2815,21 +2653,25 @@ fn lighting_split_enabled() -> bool {
 }
 
 fn lighting_split_3way_enabled() -> bool {
-    static VALUE: OnceLock<Option<String>> = OnceLock::new();
-    lighting_split_enabled()
-        && !matches!(
-            VALUE.get_or_init(|| std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok()).as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        lighting_split_enabled()
+            && !matches!(
+                std::env::var("LARP_LIGHTING_SPLIT_3WAY").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "off" | "no")
+            )
+    })
 }
 
 fn lighting_split_4way_enabled() -> bool {
-    static VALUE: OnceLock<Option<String>> = OnceLock::new();
-    lighting_split_3way_enabled()
-        && !matches!(
-            VALUE.get_or_init(|| std::env::var("LARP_LIGHTING_SPLIT_4WAY").ok()).as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        )
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        lighting_split_3way_enabled()
+            && !matches!(
+                std::env::var("LARP_LIGHTING_SPLIT_4WAY").ok().as_deref().map(str::trim),
+                Some("0" | "false" | "off" | "no")
+            )
+    })
 }
 
 fn rt_phase_boost_enabled() -> bool {
@@ -3329,11 +3171,7 @@ extern "system" fn safe_free_phase(mgr: usize, phase: usize) -> u64 {
 /// `phase=1` (`0x15b4aa0`, `dep_sem == 0`, parallel flag set).
 /// Returns `(split_active, three_way_active, four_way_active)`.
 fn inject_lighting_split(list: usize, base: usize) -> (bool, bool, bool) {
-    inject_lighting_split_inner(list, base, lighting_split_enabled())
-}
-
-fn inject_lighting_split_inner(list: usize, base: usize, enabled: bool) -> (bool, bool, bool) {
-    if list == 0 || !enabled {
+    if list == 0 || !lighting_split_enabled() {
         return (false, false, false);
     }
     let want_3way = SPLIT_3WAY_INSTALLED.load(Ordering::Acquire) && lighting_split_3way_enabled();
@@ -3468,11 +3306,7 @@ fn p11_wait_ready() {
 /// upon passing the semaphore wait (`lpt_exec_task` entry), while `P11-B`
 /// waits on `P11_READY` if `dep_sem` wasn't already signaled.
 fn inject_p11_split(list: usize, base: usize) -> bool {
-    inject_p11_split_inner(list, base, p11_split_enabled())
-}
-
-fn inject_p11_split_inner(list: usize, base: usize, enabled: bool) -> bool {
-    if list == 0 || !enabled {
+    if list == 0 || !p11_split_enabled() {
         return false;
     }
     // SAFETY: called on the single Render thread at entry of `run_phases(list)`.
@@ -3723,65 +3557,8 @@ extern "C" fn on_p11_at_58(this_ptr: usize) -> usize {
         bind_cbv_1();
         bind_cbv_2();
         bind_gi_cbv();
-        if gctx != 0 && p11_scene_uav_enabled() {
-            p11_track_scene_uav(base, gctx);
-        }
     }
     base + 0x0125_90B2
-}
-
-/// Whether Part B repeats the scene colour UAV request (default on;
-/// `LARP_P11_SCENE_UAV=0` turns it off for A/B runs).
-fn p11_scene_uav_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = !matches!(
-            std::env::var("LARP_P11_SCENE_UAV").ok().as_deref().map(str::trim),
-            Some("0" | "false" | "off" | "no")
-        );
-        tracing::info!("phase=11 split: Part B requests the scene colour UAV (LARP_P11_SCENE_UAV) on={on}");
-        on
-    })
-}
-
-/// The sky (`0x1185f13`, inside B's `0x3278690`) binds the scene colour UAV
-/// from `0x5425710` straight into `gctx + 0x39c0` and dispatches without a
-/// tracking request. Unsplit, the request that put scene colour in UAV state
-/// was the last thing before 0x6d (`0x93d998`, end of `0x3276190`), on the
-/// same list. Split, that request ends A's list, B's first tracked use is the
-/// celestial draws' lazy RT bind, and the list-boundary fixup moves scene
-/// colour UAV->RT before the sky runs: 8x8 tiles of the sky read back as zero
-/// on some frames. Make the same request at the start of B, as the title
-/// itself does at `0x1259255..0x1259290` (dl=1, code 0x105, the view's own
-/// subresource range), so B starts in UAV state and the tracker emits UAV->RT
-/// inside B after the sky, as in the unsplit list.
-unsafe fn p11_track_scene_uav(base: usize, gctx: usize) {
-    // SAFETY: B's worker, list open (the depth SRV replay just made a 0x103
-    // request through the same 0x4dbce00). Byte-checked in P11_TARGET_CHECKS.
-    unsafe {
-        let scene_uav: extern "system" fn() -> usize = std::mem::transmute(base + 0x0542_5710);
-        let track: extern "system" fn(usize, u8, usize, *const u8, u16) = std::mem::transmute(base + 0x04DB_CE00);
-        let view = scene_uav();
-        if view == 0 {
-            return;
-        }
-        let tex = *((view + 8) as *const usize);
-        if tex == 0 {
-            return;
-        }
-        let id = *((tex + 0x12) as *const u16);
-        let limit = *((base + 0x0A94_3AB8) as *const u16);
-        if id.wrapping_sub(1) >= limit {
-            return;
-        }
-        let mut range = [0u8; 8];
-        range[..4].copy_from_slice(&*((view + 0x12) as *const [u8; 4]));
-        range[4..6].copy_from_slice(&*((view + 0x16) as *const [u8; 2]));
-        *((gctx + 0x121A4) as *mut u8) = 1;
-        track(gctx, 1, tex, range.as_ptr(), 0x105);
-    }
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| tracing::info!("phase=11 split: B requested scene colour UAV (code 0x105) before 0x6d"));
 }
 
 /// Called by `larp_p11_at_6d` (`0x12590ba: call 0x369a50`, Marker `0x6d`).
@@ -3821,88 +3598,6 @@ extern "C" fn on_light_at_63b4() -> usize {
     0
 }
 
-// The mirror setup at 0x15b5532 uploads the temporal filter weights to
-// A's (four-way: A2's) context. The resolve at 0x15b621b runs on B.
-// Carry just the constants across the existing past-46 handoff. The upload
-// allocation and descriptor belong to their worker and cannot be shared.
-const MIRROR_BYTES: usize = 48;
-type UploadConstants = extern "system" fn(usize, u32, *const u8, usize) -> usize;
-type NotifyConstants = extern "system" fn(usize, u32, usize);
-
-#[derive(Clone, Copy)]
-struct MirrorWeights {
-    epoch: u64,
-    id: u32,
-    bytes: [u8; MIRROR_BYTES],
-}
-
-static MIRROR_WEIGHTS: Mutex<Option<MirrorWeights>> = Mutex::new(None);
-
-impl MirrorWeights {
-    fn capture(role: u8, epoch: u64, id: u32, data: &[u8]) -> Option<Self> {
-        // Same global CBV array as bind_static_cbv. Only A/A2 run this setup.
-        if !matches!(role, 1 | 4) || id == 0 || (id >> 2) >= (0x70C0 - 0x5540) / 8 {
-            return None;
-        }
-        Some(Self { epoch, id, bytes: data.try_into().ok()? })
-    }
-
-    fn take_for(pending: &mut Option<Self>, epoch: u64) -> Option<Self> {
-        pending.take().filter(|w| w.epoch == epoch)
-    }
-
-    /// SAFETY: gctx is B's active context. The two functions must implement
-    /// the title's upload and notification ABI checked at 0x25e851b..0x25e854a.
-    unsafe fn bind(&self, gctx: usize, upload: UploadConstants, notify: NotifyConstants) {
-        let slot = (self.id >> 2) as usize;
-        let data = upload(gctx, self.id, self.bytes.as_ptr(), MIRROR_BYTES);
-        notify(gctx, self.id, data);
-        // SAFETY: same global id and context layout as the original upload.
-        unsafe { ((gctx + 0x70C0 + slot * 2) as *mut u16).write(0) };
-    }
-}
-
-fn record_mirror_weights(role: u8, id: u32, data: &[u8]) {
-    if let Some(weights) = MirrorWeights::capture(role, TLS_LIGHT_EPOCH.with(Cell::get), id, data) {
-        *MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(weights);
-    }
-}
-
-extern "system" fn light_mirror_weights(ctx: usize, id: u32, src: *const u8, len: usize) -> usize {
-    let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: the original call and its stack source are checked before installation.
-    let upload: UploadConstants = unsafe { std::mem::transmute(base + MIRROR_UPLOAD.rva) };
-    let role = TLS_LIGHT_ROLE.with(Cell::get);
-    if role != 0 && len == MIRROR_BYTES && !src.is_null() {
-        // SAFETY: the checked caller initializes the entire block at rsp + 0x20.
-        let data = unsafe { std::slice::from_raw_parts(src, len) };
-        record_mirror_weights(role, id, data);
-    }
-    upload(ctx, id, src, len)
-}
-
-fn take_mirror_weights() -> Option<MirrorWeights> {
-    if TLS_LIGHT_ROLE.with(Cell::get) != 2 {
-        return None;
-    }
-    light_wait_past_46();
-    let epoch = TLS_LIGHT_EPOCH.with(Cell::get);
-    MirrorWeights::take_for(&mut MIRROR_WEIGHTS.lock().unwrap_or_else(|e| e.into_inner()), epoch)
-}
-
-fn bind_mirror_weights(weights: MirrorWeights) {
-    let base = LPT_BASE.load(Ordering::Relaxed);
-    // SAFETY: called on B's worker inside the mirror block with live TLS.
-    unsafe {
-        let gctx = *((read_tls_base() + 0x12A8) as *const usize);
-        if gctx != 0 {
-            let upload: UploadConstants = std::mem::transmute(base + MIRROR_UPLOAD.rva);
-            let notify: NotifyConstants = std::mem::transmute(base + MIRROR_NOTIFY.rva);
-            weights.bind(gctx, upload, notify);
-        }
-    }
-}
-
 /// Replaces `0x15b58ae: call 0x369a50` (`Marker 0x47`). Part A / A2 signals `PAST_46`.
 extern "system" fn light_at_47(ctx: usize, marker_id: u32) -> u64 {
     let role = TLS_LIGHT_ROLE.with(Cell::get);
@@ -3928,8 +3623,8 @@ extern "system" fn light_at_48(ctx: usize, marker_id: u32) -> u64 {
 /// Replaces `0x15b6207: call 0x3298510` (`49b`). Part B waits for `PAST_46`
 /// before `0x25eed00` could touch ping-pong history `0x076b9000`.
 extern "system" fn light_at_49b(a: usize, b: usize, c: usize, d: usize) -> u64 {
-    if let Some(weights) = take_mirror_weights() {
-        bind_mirror_weights(weights);
+    if TLS_LIGHT_ROLE.with(Cell::get) == 2 {
+        light_wait_past_46();
     }
     // SAFETY: `base + 0x0329_8510` is the byte-verified `49b` target.
     let f: extern "system" fn(usize, usize, usize, usize) -> u64 =
@@ -4583,7 +4278,6 @@ fn install_lpt_scheduler(blake3_hex: &str, s: &Subrender, base: usize, threads: 
                         base,
                         &[
                             (SITE_LIGHT_3F, jump(larp_light_at_3f as *const () as usize)),
-                            (SITE_MIRROR_WEIGHTS, call(light_mirror_weights as *const () as usize)),
                             (SITE_LIGHT_47, call(light_at_47 as *const () as usize)),
                             (SITE_LIGHT_49, jump(larp_light_at_49 as *const () as usize)),
                             (SITE_LIGHT_49B, call(light_at_49b as *const () as usize)),

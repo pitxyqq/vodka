@@ -19,8 +19,8 @@
 //! of all of them ([`Parts`]); each identity has its own file and its header
 //! must still match. A name with this run's own sampler places is never
 //! kept ([`note`]). A pipeline passed over by the manifest still has its blob
-//! checked against the disk index (`super::blobs::manifest_on_disk`) or the
-//! writer queue. A miss still goes through normal pipeline creation.
+//! checked on disk (`super::blobs::on_disk`), so a missing or deleted blob is
+//! made as before.
 //!
 //! Each `warm-manifest-v2-<identity>.bin` beside the blobs holds [`MAGIC`], the
 //! identity (32 bytes), then records in strictly increasing key order. Each
@@ -41,7 +41,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, Once, OnceLock, RwLock};
+use std::sync::{Mutex, Once, OnceLock};
 
 use larp_shader::emit::Strips;
 
@@ -69,12 +69,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_UPLOAD_ARENA_AHEAD",
     "LARP_HEAP_GROW_ONE",
     "LARP_UPLOAD_HEAP_RETAIN",
-    "LARP_GEOMETRY_TILE_HEAPS",
     "LARP_HOST_RAM_FLOOR_MB",
-    "LARP_XMEM_SMALL_ARENA",
     "LARP_ASYNC_RESIDENT",
-    "LARP_RESIDENCY_PRIORITY",
-    "LARP_CARD_ROOM",
     "LARP_MIPS_READ_POOL",
     "LARP_ADAPTIVE_MIP_LIMITS",
     "LARP_TEXTURE_ALLOC_INFO_CACHE",
@@ -82,7 +78,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_TEXHEAP_FAST_SEARCH",
     "LARP_CARD_HEAP_MB",
     "LARP_TEX_BLOCK_MB",
-    "LARP_RT_POSITIONS_MB",
     "LARP_RECORD_PRIORITY",
     "LARP_TITLE_PRIORITY_MAX",
     "LARP_CORES",
@@ -111,7 +106,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SEND_AS_PREPARED_MIN_WEIGHT",
     "LARP_SEND_AS_PREPARED_MAX_INFLIGHT",
     "LARP_DEFER_CLOSE",
-    "LARP_LATE_MOST",
     "VODKA_BATCH_DETILE",
     "LARP_SYNC_LOG",
     "LARP_NV_COMPILER_PRIO",
@@ -135,12 +129,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
     "LARP_KEPT_MIPS_MB",
-    // Kept-mip retention floor over budget (mips.rs kept_floor).
-    "LARP_KEPT_FLOOR_MB",
     "LARP_QUAD_PREWARM",
     "LARP_QUAD_VARIANT_WAIT",
     "LARP_PIPELINE_WAIT_MS",
-    "LARP_SHADOW_WAIT",
     "LARP_PIPELINE_HOLD_PRIORITY",
     "LARP_PIPELINE_BLOBS_MEMORY_MB",
     "LARP_WORKER_STACK_MB",
@@ -158,11 +149,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_REPLAY_AFTER",
     "LARP_REPLAY_LIVE",
     "LARP_REPLAY_UNPACED",
-    // The water disturbers' order (`larp_hle::water_order`): hooks on the
-    // title's CPU code that order its disturber records and count reads. It
-    // reaches no pipeline's description, and its off and on runs must start
-    // from the same warm manifest to be compared at all.
-    "LARP_WATER_DISTURBER_ORDER",
     "LARP_TABLE_REPLAY_CAPTURE",
     "LARP_TABLE_REPLAY_AFTER",
     "LARP_TRACY_FINE",
@@ -185,7 +171,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_HDR_MAX_NITS",
     "LARP_HDR_REFRESH",
     "LARP_OVERLAY_THEME",
-    "LARP_OVERLAY_LANG",
     "LARP_DLSS_PRESET",
     "LARP_XESS_FG",
     // Frame pacing and memory reporting do not change pipeline descriptions.
@@ -207,14 +192,10 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DS_LIGHTBAR",
     "LARP_DS_TOUCHPAD",
     "LARP_DS_SDL",
-    // Store entitlements, DirectStorage caching and decompression, and queue/thread layout.
+    // Store entitlements, the DirectStorage cap and queue/thread layout.
     "LARP_OWNED",
     "LARP_DSTORAGE_CACHE_GB",
-    // How long unused pipeline blobs are kept (`super::prune_unused_blobs`).
-    "LARP_CACHE_MAX_AGE_DAYS",
     "LARP_DSTORAGE_PRIORITY",
-    "LARP_DSTORAGE_WORKERS",
-    "LARP_INFLATE",
     "LARP_INFLATE_CACHE_MB",
     "LARP_INFLATE_STATS",
     "LARP_ARENA_KEEP",
@@ -248,23 +229,16 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_DLSS_KEEP_SR",
     "LARP_DLSS_BIAS_MASK",
     "LARP_MMCSS_RELAY",
-    // Audio look-ahead switches: runtime state only, no shader translation.
-    "LARP_AUDIO_BUFFER_MS",
-    "LARP_AUDIO_ADAPTIVE",
     "LARP_ALIAS_TILED",
     "LARP_ALIAS_SHARE",
     "LARP_ALIAS_OWN",
-    "LARP_ALIAS_OWN_SCREEN",
     "LARP_ALIAS_WHOLE",
     "LARP_ALIAS_SHARE_MIN",
-    "LARP_ALIAS_OVERLAP_LIMIT",
     // SDK discovery paths do not change the title's pipeline descriptions.
     "LARP_DLSS_PATH",
     "LARP_FSR_PATH",
     "LARP_XESS_PATH",
     "LARP_LATEWARP_PATH",
-    // Texture streaming pressure at run time; no shader or blob changes (#2766).
-    "LARP_NEAR_THIN_OVER_BUDGET",
     // CPU scheduling, audio, streaming and promoted-stage cache knobs.
     "LARP_DISABLE_ECOQOS",
     "LARP_PROMOTED_STAGE_CACHE",
@@ -285,7 +259,6 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LIGHTING_BOOST",
     "LARP_LIGHTING_PROF",
     "LARP_P11_SPLIT",
-    "LARP_P11_SCENE_UAV",
     "LARP_RT_PHASE_BOOST",
     "LARP_RT_COMPACT_PREBUILT",
     "LARP_RT_COMPACT_MOST",
@@ -364,9 +337,7 @@ struct Loaded {
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
-    // Startup workers probe the same manifest concurrently. Updates and
-    // checkpoint snapshots still hold an exclusive lock.
-    state: RwLock<State>,
+    state: Mutex<State>,
     trimmed: Once,
 }
 
@@ -380,12 +351,8 @@ static MANIFEST: OnceLock<Loaded> = OnceLock::new();
 /// One save at a time, in the order their contents were taken.
 static FLUSHING: Mutex<()> = Mutex::new(());
 
-fn state(loaded: &Loaded) -> std::sync::RwLockReadGuard<'_, State> {
-    loaded.state.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn state_mut(loaded: &Loaded) -> std::sync::RwLockWriteGuard<'_, State> {
-    loaded.state.write().unwrap_or_else(|e| e.into_inner())
+fn state(loaded: &Loaded) -> std::sync::MutexGuard<'_, State> {
+    loaded.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Reads the manifest of this build, if it is on (`make::listed`, before
@@ -463,7 +430,7 @@ fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'sta
         }
         Err(reason) => (Entries::new(), reason),
     };
-    let state = RwLock::new(State { entries, dirty: false });
+    let state = Mutex::new(State { entries, dirty: false });
     let loaded = Loaded {
         generation: larp_shader::emit::settings_generation(),
         mode,
@@ -488,14 +455,10 @@ pub(crate) fn mode() -> Mode {
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
-    expected_id(key).map(|id| to_hex(&id))
-}
-
-/// Keep the manifest's binary name for the in-memory blob index.
-pub(super) fn expected_id(key: &str) -> Option<[u8; 16]> {
     let loaded = active()?;
     let key = hex16(key)?;
-    state(loaded).entries.get(&key).copied()
+    let name = *state(loaded).entries.get(&key)?;
+    Some(to_hex(&name))
 }
 
 /// The title pipeline with `key` was made, loaded or passed over under the
@@ -506,7 +469,7 @@ pub(super) fn expected_id(key: &str) -> Option<[u8; 16]> {
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
     let Some(loaded) = active() else { return };
-    let mut state = state_mut(loaded);
+    let mut state = state(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
     }
@@ -529,7 +492,7 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
     let (Some(loaded), Some(key)) = (active(), hex16(key)) else { return };
-    let mut state = state_mut(loaded);
+    let mut state = state(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
     }
@@ -569,7 +532,7 @@ pub(crate) fn flush() -> Option<io::Result<usize>> {
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
     let _one = FLUSHING.lock().unwrap_or_else(|e| e.into_inner());
     let (count, mut bytes) = {
-        let mut state = state_mut(loaded);
+        let mut state = state(loaded);
         if !state.dirty {
             return None;
         }
@@ -590,7 +553,7 @@ fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
             Some(Ok(count))
         }
         Err(e) => {
-            state_mut(loaded).dirty = true;
+            state(loaded).dirty = true;
             Some(Err(e))
         }
     }
@@ -708,28 +671,6 @@ fn trim_manifests(current: &Path) {
     }
 }
 
-/// The blob names of this run's manifest and of every other one in `dir` a
-/// run loaded or wrote since `cutoff`. `None` when one of them cannot be read
-/// whole: then nothing can be said to be unused.
-pub(super) fn names_in_use(dir: &Path, cutoff: std::time::SystemTime) -> Option<std::collections::HashSet<[u8; 16]>> {
-    let mut names = std::collections::HashSet::new();
-    if let Some(loaded) = MANIFEST.get() {
-        names.extend(state(loaded).entries.values().copied());
-    }
-    for file in std::fs::read_dir(dir).ok()? {
-        let file = file.ok()?;
-        let name = file.file_name();
-        let Some(hex) = name.to_str().and_then(|n| n.strip_prefix(FILE_PREFIX)?.strip_suffix(".bin")) else { continue };
-        let Ok(identity) = blake3::Hash::from_hex(hex) else { continue };
-        if file.metadata().ok()?.modified().ok()? < cutoff {
-            continue;
-        }
-        let entries = decode(&std::fs::read(file.path()).ok()?, identity.as_bytes())?;
-        names.extend(entries.into_values());
-    }
-    Some(names)
-}
-
 /// 32 lower-case hex digits as 16 bytes; `None` for anything else.
 fn hex16(text: &str) -> Option<[u8; 16]> {
     let digits = text.as_bytes();
@@ -748,14 +689,12 @@ fn hex16(text: &str) -> Option<[u8; 16]> {
     Some(bytes)
 }
 
-pub(super) fn to_hex(bytes: &[u8; 16]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut name = String::with_capacity(32);
-    for &byte in bytes {
-        name.push(HEX[usize::from(byte >> 4)] as char);
-        name.push(HEX[usize::from(byte & 15)] as char);
-    }
-    name
+fn to_hex(bytes: &[u8; 16]) -> String {
+    use std::fmt::Write;
+    bytes.iter().fold(String::with_capacity(32), |mut text, b| {
+        let _ = write!(text, "{b:02x}");
+        text
+    })
 }
 
 /// What a blob's name follows from, beyond the title pipeline's key.
@@ -1014,8 +953,6 @@ mod tests {
         let vars = [
             "LARP_LOADED_DETILE", "LARP_SDL", "LARP_HDR_PAPER_WHITE", "LARP_HDR_MAX_NITS",
             "LARP_UPLOAD_ARENA_SHARED", "LARP_UPLOAD_ARENA_AHEAD", "LARP_HEAP_GROW_ONE", "LARP_UPLOAD_HEAP_RETAIN",
-            "Larp_Dstorage_Workers",
-            "larp_inflate",
             "LARP_ASYNC_RESIDENT", "LARP_MIPS_READ_POOL", "LARP_TEXTURE_ALLOC_INFO_CACHE", "LARP_TEXHEAP_FAST_SEARCH",
             "LARP_CARD_HEAP_MB", "LARP_TEX_BLOCK_MB", "LARP_COMPACT_TIMING", "LARP_COMPACT_TEXTURES",
             "LARP_PRELOAD", "LARP_PRELOAD_FLUSH_S", "LARP_KEEP_GRAPHICS_PIPELINES", "LARP_KEEP_DRAWN_PIPELINES",
@@ -1060,9 +997,6 @@ mod tests {
             "LARP_XESS_FG", "Larp_Input_Script", "LARP_PROMPTS", "LARP_MNK_BINDINGS", "LARP_DS_TRIGGERS",
             "LARP_DS_TRIGGER_STRENGTH", "LARP_DS_TRIGGER_RUMBLE", "LARP_DS_HAPTICS", "LARP_DS_LIGHTBAR",
             "LARP_DS_TOUCHPAD", "LARP_DS_SDL", "LARP_OWNED", "LARP_DSTORAGE_CACHE_GB", "LARP_DSTORAGE_PRIORITY",
-            "LARP_CACHE_MAX_AGE_DAYS", "LARP_RT_POSITIONS_MB", "LARP_ALIAS_OVERLAP_LIMIT", "LARP_LATE_MOST",
-            "LARP_DSTORAGE_WORKERS",
-            "LARP_INFLATE",
             "LARP_SUBRENDER_WORKERS", "LARP_ADAPTIVE_MIP_LIMITS",
             "LARP_ASYNC_COMPUTE", "LARP_HOST_RAM_FLOOR_MB", "LARP_RECORD_PRIORITY", "LARP_TEXTURE_AT_CACHE",
             "LARP_TITLE_PRIORITY_MAX", "LARP_CORES", "LARP_AUDIO_CORES", "LARP_AUDIO_LOGICAL_CAP",
@@ -1073,7 +1007,7 @@ mod tests {
             "LARP_CUT_PSO_PRELOAD", "LARP_WARM_SIBLINGS",
             "LARP_DATA_DIR", "LARP_TILES_AFTER_COPIES", "LARP_COMPILER_GUARD", "LARP_AMD_FAST_FP",
             "LARP_SHADOW_SLABS", "LARP_COPY_SLAB", "LARP_DEFER_LISTS", "LARP_ALLOCATOR_RESETS",
-            "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_OWN_SCREEN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
+            "LARP_DLSS_BIAS_MASK", "LARP_ALIAS_SHARE", "LARP_ALIAS_OWN", "LARP_ALIAS_WHOLE", "LARP_ALIAS_SHARE_MIN",
             "LARP_THIN_STREAM_YIELD", "LARP_THIN_THREADS", "LARP_THIN_EARLY_PRIORITY", "LARP_THIN_LARGEST_FIRST", "LARP_THIN_TRACE_MS",
             "LARP_DRIVER_CACHE_TRIM", "LARP_KEEP_MIN_FREE_MB", "LARP_INFLATE_CACHE_MB", "LARP_INFLATE_STATS", "LARP_ARENA_KEEP",
             "LARP_CAPTURE", "LARP_CAPTURE_FULLRES", "LARP_CAPTURE_WORLD", "LARP_CAPTURE_WORLD_EVERY",
@@ -1084,7 +1018,7 @@ mod tests {
             "LARP_FRAME_RATE", "LARP_MEM_LOG", "LARP_LOG_FILE",
             "LARP_TRANSITION_RUNS", "LARP_COALESCE_LIST_BARRIERS",
             "LARP_DLSS_PATH", "LARP_FSR_PATH", "LARP_XESS_PATH",
-            "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS", "LARP_NEAR_THIN_OVER_BUDGET", "LARP_KEPT_FLOOR_MB",
+            "LARP_STRIPED_SWEEP", "LARP_UPLOAD_TAILS",
             "LARP_DISABLE_ECOQOS", "LARP_PROMOTED_STAGE_CACHE",
             "LARP_HEAP_PASS_DEFER_WAIT", "LARP_ENTRY_BUSY_DIRECT", "LARP_HEAP_SCATTER", "LARP_HEAP_GAP",
             "LARP_ASYNC_PRELUDE_SPLIT", "LARP_CARD_CLOCK",
@@ -1109,35 +1043,12 @@ mod tests {
             "LARP_CAPTURE_UNKNOWN", "LARP_CAPTURE_WORLD_UNKNOWN", "LARP_CAPTUREX",
             "LARP_REPLAY_UNKNOWN", "LARP_TABLE_REPLAY_UNKNOWN",
             "LARP_FSR_PATH_EXTRA",
-            "LARP_DSTORAGE_WORKERS_EXTRA",
-            "LARP_INFLATE_EXTRA",
             "LARP_MIXER_CADENCE_UNKNOWN", "LARP_PIPELINE_RECOVERY_UNKNOWN",
             "LARP_FRAME_RATE_UNKNOWN", "LARP_MEM_LOG_UNKNOWN",
             "LARP_SEND_AS_PREPARED_UNKNOWN",
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
-        }
-    }
-
-    #[test]
-    fn overlay_language_reuses_the_warm_manifest() {
-        let with = |key: &str, value: &str| {
-            let mut p = parts();
-            p.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
-            p.identity()
-        };
-        let english = with("LARP_OVERLAY_LANG", "en");
-        let bytes = encode(&english, vec![(name(1), name(2))]);
-        for lang in ["zh-CN", "zh-TW"] {
-            let id = with("LARP_OVERLAY_LANG", lang);
-            let entries = decode(&bytes, &id).unwrap_or_else(|| panic!("cache miss for {lang}"));
-            assert_eq!(entries.get(&name(1)), Some(&name(2)));
-        }
-        assert_eq!(english, parts().identity(), "language unset");
-        assert_eq!(english, with("larp_overlay_lang", "zh-CN"));
-        for key in ["LARP_OVERLAY_LANG_EXTRA", "LARP_SHADER_OPT", "VKD3D_CONFIG"] {
-            assert!(decode(&bytes, &with(key, "1")).is_none(), "{key} must affect the identity");
         }
     }
 
@@ -1238,7 +1149,7 @@ mod tests {
             let (loaded, _) = load_from(&dir, id, Mode::On);
             assert!(state(&loaded).entries.is_empty());
             assert!(flush_loaded(&loaded).is_none());
-            *state_mut(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
+            *state(&loaded) = State { entries: Entries::from([(name(1), blob)]), dirty: true };
             assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
         }
         for (id, blob) in [(a, name(2)), (b, name(3))] {
@@ -1272,7 +1183,7 @@ mod tests {
         assert_eq!(loaded.path, dir.join(format!("warm-manifest-v2-{hex}.bin")));
         assert!(state(&loaded).entries.is_empty());
         assert!(flush_loaded(&loaded).is_none());
-        *state_mut(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
+        *state(&loaded) = State { entries: Entries::from([(name(1), name(3))]), dirty: true };
         // Block the final rename after the temporary file was written.
         std::fs::create_dir(&loaded.path)?;
         assert!(flush_loaded(&loaded).unwrap().is_err());
@@ -1316,7 +1227,7 @@ mod tests {
             let listed = state(&loaded).entries.contains_key(&name(1));
             assert_eq!(warm_decision(loaded.mode, true, listed, true), Warm::Normal);
             assert!(flush_loaded(&loaded).is_none());
-            *state_mut(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
+            *state(&loaded) = State { entries: Entries::from([(name(1), name(4))]), dirty: true };
             assert_eq!(flush_loaded(&loaded).unwrap()?, 1);
             let (recovered, _) = load_from(&dir, id, Mode::On);
             assert_eq!(state(&recovered).entries, Entries::from([(name(1), name(4))]));
@@ -1352,7 +1263,7 @@ mod tests {
         assert_eq!(found, "current");
         assert!(flush_loaded(&warm).is_none());
         let (loaded, _) = load_from(&dir, [99; IDENTITY], Mode::On);
-        state_mut(&loaded).dirty = true;
+        state(&loaded).dirty = true;
         assert_eq!(flush_loaded(&loaded).unwrap()?, 0);
         assert!(loaded.path.is_file());
         for i in 1..=KEEP_MANIFESTS + 1 {
@@ -1369,7 +1280,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("larp-checkpoint-{}-{nonce}", std::process::id()));
         let entries = Entries::from([(name(1), name(2))]);
         let (loaded, _) = load_from(&dir, [7; IDENTITY], Mode::On);
-        *state_mut(&loaded) = State { entries: entries.clone(), dirty: true };
+        *state(&loaded) = State { entries: entries.clone(), dirty: true };
         // A file in the directory's place forces a real failed write.
         std::fs::write(&dir, b"occupied")?;
         assert!(flush_loaded(&loaded).unwrap().is_err());
@@ -1447,17 +1358,6 @@ mod tests {
     }
 
     #[test]
-    fn blob_names_keep_leading_zeros_and_lowercase_hex() {
-        let mut bytes = [0; 16];
-        for value in 0..=u8::MAX {
-            bytes[15] = value;
-            let text = to_hex(&bytes);
-            assert_eq!(text, format!("{value:032x}"));
-            assert_eq!(hex16(&text), Some(bytes));
-        }
-    }
-
-    #[test]
     fn only_32_hex_digit_keys_and_names_are_kept() {
         let key = "0123456789abcdef0123456789abcdef";
         let name = "fedcba9876543210fedcba9876543210";
@@ -1525,22 +1425,5 @@ mod tests {
         for bogus in ["2", "disabled", "verify-all", "\"0\""] {
             assert_eq!(mode(Some(bogus)), Mode::On, "{bogus:?}");
         }
-    }
-    /// The water disturbers' order switch hooks title CPU code only, so its
-    /// off, on and probe runs share one warm manifest and can be compared. A
-    /// description input still changes the identity.
-    #[test]
-    fn water_order_switch_keeps_the_warm_manifest() {
-        let with = |extra: Option<(&str, &str)>| {
-            let mut p = parts();
-            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
-            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
-            p.identity()
-        };
-        let base = with(None);
-        for value in ["1", "0", "probe"] {
-            assert_eq!(with(Some(("LARP_WATER_DISTURBER_ORDER", value))), base, "LARP_WATER_DISTURBER_ORDER={value}");
-        }
-        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 }

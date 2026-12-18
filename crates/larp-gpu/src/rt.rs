@@ -281,20 +281,11 @@ fn make_ready() -> Option<Ready> {
     if !off() {
         tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
     }
-    let bytes = u64::from(COUNTS_DWORDS) * 4;
-    // Only diagnostics builds read the counts on the CPU; elsewhere they are
-    // a root UAV the shaders' InterlockedAdds hit, kept in the card's memory
-    // (committed, so zeroed) instead of over the bus.
-    #[cfg(feature = "diagnostics")]
-    let (counts, data) = {
-        let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, bytes)?;
-        // SAFETY: the mapping of a buffer of that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-        (counts, data)
-    };
-    #[cfg(not(feature = "diagnostics"))]
-    let counts = host.uav_buffer(crate::hostmem::Pool::RayTracing, bytes)?;
+    let dwords = COUNTS_DWORDS;
+    let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
+    // SAFETY: the mapping of a buffer of that many bytes.
+    unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
     let empty = make_empty(host, &device)?;
     // SAFETY: live buffers owned by `Ready` for the process lifetime.
     let empty_gpu = unsafe { empty.GetGPUVirtualAddress() };
@@ -401,69 +392,20 @@ impl Drop for Range {
 
 /// Free runs of a range of bytes, taken first fit: offset to length, none touching another. The
 /// positions' pool ([`Pool`]) and each buffer of the prebuilt structures ([`Slab`]) are one.
-struct Runs {
-    free: BTreeMap<u64, u64>,
-    /// Every run starting before `resume` has at most `prefix_max` bytes.
-    /// Use `u64::MAX` when the bound covers the whole map.
-    resume: u64,
-    prefix_max: u64,
-}
+struct Runs(BTreeMap<u64, u64>);
 
 impl Runs {
     /// `len` bytes, all free.
     fn new(len: u64) -> Runs {
-        Runs {
-            free: BTreeMap::from([(0, len)]),
-            resume: 0,
-            prefix_max: 0,
-        }
+        Runs(BTreeMap::from([(0, len)]))
     }
 
-    /// Skip the prefix only if even its upper bound is too small. A smaller
-    /// request can still take an earlier run without invalidating the bound:
-    /// taking bytes only shortens a run and moves its start to the right.
-    fn find(&mut self, len: u64) -> Option<(u64, u64)> {
-        let start = if len > self.prefix_max {
-            self.resume
-        } else {
-            0
-        };
-        if start == u64::MAX {
-            return None;
-        }
-        let mut largest = if start == 0 { 0 } else { self.prefix_max };
-        for (&at, &free) in self.free.range(start..) {
-            if free < len {
-                largest = largest.max(free);
-                continue;
-            }
-            if at >= self.resume {
-                self.resume = at;
-                self.prefix_max = largest;
-            }
-            return Some((at, free));
-        }
-        self.resume = u64::MAX;
-        self.prefix_max = largest;
-        None
-    }
-
-    /// Take `len` bytes from the first run that fits.
+    /// The first free run of `len` bytes.
     fn take(&mut self, len: u64) -> Option<u64> {
-        // No search needed on an unfragmented buffer.
-        let (at, free) = if self.free.len() <= 1 {
-            let entry = self.free.first_entry()?;
-            if *entry.get() < len {
-                return None;
-            }
-            entry.remove_entry()
-        } else {
-            let (at, free) = self.find(len)?;
-            self.free.remove(&at);
-            (at, free)
-        };
+        let (&at, &free) = self.0.iter().find(|e| *e.1 >= len)?;
+        self.0.remove(&at);
         if free > len {
-            self.free.insert(at + len, free - len);
+            self.0.insert(at + len, free - len);
         }
         Some(at)
     }
@@ -471,75 +413,17 @@ impl Runs {
     /// `len` bytes at `at` free again, joined with the free runs beside them.
     fn give(&mut self, at: u64, len: u64) {
         let (mut from, mut n) = (at, len);
-        if let Some((&before, &l)) = self.free.range(..at).next_back()
+        if let Some((&before, &l)) = self.0.range(..at).next_back()
             && before + l == at
         {
-            self.free.remove(&before);
+            self.0.remove(&before);
             from = before;
             n += l;
         }
-        if let Some(l) = self.free.remove(&(at + len)) {
+        if let Some(l) = self.0.remove(&(at + len)) {
             n += l;
         }
-        // A returned range can join both neighbours. Check the combined
-        // run before letting a later search skip it.
-        if from < self.resume && n > self.prefix_max {
-            self.resume = from;
-        }
-        self.free.insert(from, n);
-    }
-}
-
-#[cfg(test)]
-mod runs_tests {
-    use super::Runs;
-
-    #[test]
-    fn first_fit_after_a_miss_and_a_two_sided_merge() {
-        let mut runs = Runs::new(256);
-        assert_eq!(runs.take(272), None);
-        for i in 0..8 {
-            assert_eq!(runs.take(32), Some(i * 32));
-        }
-        assert_eq!(runs.take(16), None);
-        for at in [32, 96, 160] {
-            runs.give(at, 32);
-        }
-        assert_eq!(runs.take(48), None);
-        assert_eq!(runs.take(64), None);
-        assert_eq!(runs.take(32), Some(32));
-        runs.give(32, 32);
-        runs.give(64, 32);
-        assert_eq!(runs.take(80), Some(32));
-        assert_eq!(runs.take(16), Some(112));
-        assert_eq!(runs.take(32), Some(160));
-    }
-
-    #[test]
-    fn first_fit_matches_a_linear_search_during_reuse() {
-        let mut runs = Runs::new(4096);
-        let mut live = [None; 64];
-        let mut seed = 1u32;
-        for _ in 0..4096 {
-            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-            let slot = &mut live[(seed >> 26) as usize];
-            if let Some((at, len)) = slot.take() {
-                runs.give(at, len);
-            }
-            let len = u64::from(1 + (seed >> 16) % 12) * 16;
-            let first = runs
-                .free
-                .iter()
-                .find(|&(_, &n)| n >= len)
-                .map(|(&at, _)| at);
-            let taken = runs.take(len);
-            assert_eq!(taken, first);
-            *slot = taken.map(|at| (at, len));
-        }
-        for (at, len) in live.into_iter().flatten() {
-            runs.give(at, len);
-        }
-        assert_eq!(runs.take(4096), Some(0));
+        self.0.insert(from, n);
     }
 }
 
@@ -1358,8 +1242,8 @@ impl<T> Versions<T> {
         self.pending.last().into_iter().chain(self.submitted.as_ref()).max_by_key(|g| g.build)
     }
 
-    /// Only earlier commands in this recording and submitted writers are
-    /// visible to a build or trace. A foreign recording can still be cancelled.
+    /// Only earlier commands in this recording are ordered before its TLAS.
+    /// A foreign recording can be cancelled even after we upload the table.
     fn for_list(&self, list: u64) -> Option<&Arc<Generation<T>>> {
         self.pending.iter().rev().find(|g| g.list == list).or(self.submitted.as_ref())
     }
@@ -1992,25 +1876,8 @@ fn live_table_layout(table_words: usize, offset_words: usize) -> (u64, u64) {
     (offsets_at, total)
 }
 
-// Keep some room for successive snapshots, but avoid reserving a full
-// 2 MiB for each small allocation during sustained streaming pressure.
-fn live_slab_capacity(total: u64, pressure: u32) -> u64 {
-    let floor = match pressure {
-        0 | 1 => 2 << 20,
-        2 | 3 => 1 << 20,
-        _ => 512 << 10,
-    };
-    total.max(floor)
-}
-
-#[test]
-fn live_slab_reserve_never_truncates_a_snapshot() {
-    let (_, small) = live_table_layout(2048, 1024);
-    for (pressure, floor) in [(0, 2048), (1, 2048), (2, 1024), (3, 1024), (4, 512)] {
-        assert_eq!(live_slab_capacity(small, pressure), floor << 10);
-        assert_eq!(live_slab_capacity((3 << 20) + 256, pressure), (3 << 20) + 256);
-    }
-}
+/// Minimum size of a bump-suballocated GPU slab holding [`LiveGpu`] snapshots (2 MiB).
+const LIVE_SLAB_MIN: u64 = 2 << 20;
 
 /// Append-only CPU-visible GPU slab for [`Live`] table/offset snapshots (#1444).
 /// Placed in CPU-visible VRAM (`card_mapped_buffer`) when available so `INSTANCES`
@@ -2038,65 +1905,9 @@ impl Drop for LiveSlab {
 struct LiveSlabCursor {
     slab: Arc<LiveSlab>,
     used: u64,
-    idle: bool,
 }
 
 static LIVE_SLAB: Mutex<Option<LiveSlabCursor>> = Mutex::new(None);
-
-fn retire_idle_slab(was_idle: &mut bool, pressure: u32, owners: usize) -> bool {
-    let idle = pressure >= 2 && owners == 1;
-    let retire = idle && *was_idle;
-    *was_idle = idle;
-    retire
-}
-
-#[test]
-fn active_snapshots_and_recovery_restart_the_idle_grace_period() {
-    let mut idle = false;
-    for (pressure, owners) in [(4, 1), (4, 2), (4, 1), (0, 1), (2, 1)] {
-        assert!(!retire_idle_slab(&mut idle, pressure, owners));
-    }
-    assert!(retire_idle_slab(&mut idle, 2, 1));
-}
-
-fn try_slab_cursor<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
-    match lock.try_lock() {
-        Ok(guard) => Some(guard),
-        Err(std::sync::TryLockError::WouldBlock) => None,
-        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
-    }
-}
-
-#[test]
-fn slab_sweep_skips_contention_and_recovers_after_poison() {
-    let lock = Mutex::new(42);
-    let held = lock.lock().unwrap();
-    assert!(try_slab_cursor(&lock).is_none());
-    drop(held);
-    assert_eq!(*try_slab_cursor(&lock).unwrap(), 42);
-    #[cfg(panic = "unwind")]
-    {
-        let _ = std::panic::catch_unwind(|| {
-            let _guard = lock.lock().unwrap();
-            panic!("poison test cursor");
-        });
-        assert!(lock.is_poisoned());
-        assert_eq!(*try_slab_cursor(&lock).unwrap(), 42);
-    }
-}
-
-// Called once per second. Drop only the cursor's own reference after
-// two consecutive idle observations. Never overwrite an old GPU range.
-pub(crate) fn trim_live_slab() {
-    let Some(mut cursor) = try_slab_cursor(&LIVE_SLAB) else { return };
-    let Some(c) = cursor.as_mut() else { return };
-    if retire_idle_slab(&mut c.idle, crate::cardmem::pressure_level(), Arc::strong_count(&c.slab)) {
-        let old = cursor.take();
-        drop(cursor);
-        // LiveSlab::drop uses host retirement. Recorded lists also keep the resource.
-        drop(old);
-    }
-}
 
 /// GPU-side slice of a [`Live`] snapshot's `table` and `offsets` arrays inside a [`LiveSlab`].
 struct LiveGpu {
@@ -2114,7 +1925,6 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             if end <= c.slab.cap {
                 let at = c.used;
                 c.used = end;
-                c.idle = false;
                 Some((c.slab.clone(), at))
             } else {
                 None
@@ -2125,7 +1935,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
         Some(pair) => pair,
         None => {
             let host = host()?;
-            let cap = live_slab_capacity(total, crate::cardmem::pressure_level());
+            let cap = total.max(LIVE_SLAB_MIN);
             let (resource, data) = host
                 .card_mapped_buffer(crate::hostmem::Pool::RayTracing, cap)
                 .or_else(|| host.upload_buffer(crate::hostmem::Pool::RayTracing, cap))?;
@@ -2136,7 +1946,7 @@ fn upload_live_tables(table: &[u64], offsets: &[u32]) -> Option<LiveGpu> {
             let slab = Arc::new(LiveSlab { resource: Some(resource), data, gpu, cap, bytes });
             let old = {
                 let mut cur = LIVE_SLAB.lock().unwrap_or_else(|e| e.into_inner());
-                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total, idle: false })
+                cur.replace(LiveSlabCursor { slab: slab.clone(), used: total })
             };
             drop(old);
             (slab, 0)
@@ -2246,6 +2056,9 @@ impl<T> LiveCache<T> {
     }
 }
 
+/// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
+static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
+
 /// A change of bottom levels can be followed by a long gap with no top-level
 /// builds. No list can reuse the old tables then, but the cache still holds
 /// their position ranges, slab leases and sparse spans. Retire them only if
@@ -2267,9 +2080,6 @@ fn take_stale_tables<T>(
     };
     Some(std::mem::replace(&mut *kept, empty))
 }
-
-/// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
-static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
 
 /// Once per host sweep. Retire outside the cache lock. Recordings and
 /// standing top levels keep their own references to the resources they use.
@@ -2431,42 +2241,29 @@ fn keep_generation(list: &HostList, g: Arc<Generation>) {
 /// The recorded binding may run before, between, or after queued rebuilds.
 /// Snapshot both the submitted owner and all still-recordable generations.
 /// A later writer retires the previous submitted owner behind the GPU fence.
-fn readers(title: u64, list: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
+fn readers(title: u64) -> smallvec::SmallVec<[Arc<Generation>; 4]> {
     let guard = map_read();
-    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)) else {
+    let Some(s) = guard.as_ref().and_then(|m| m.get(&title)).filter(|s| s.top) else {
         return smallvec::SmallVec::new();
     };
     let slots = heap_slots();
     let built = slots.as_ref().and_then(|h| h.built.get(&title)).and_then(|shown| shown.generation.as_ref());
-    direct_readers(s, list, built)
-}
-
-/// The first owner supplies both addresses for a direct trace. A pending
-/// build on another list may never execute, even if we keep its buffers
-/// alive. Use the same visibility rule as the BLAS table in `live`.
-fn direct_readers<T>(
-    s: &Versions<T>,
-    list: u64,
-    built: Option<&Arc<Generation<T>>>,
-) -> smallvec::SmallVec<[Arc<Generation<T>>; 4]> {
     let mut held = smallvec::SmallVec::new();
-    if let Some(bound) = s.for_list(list) {
-        readers_into(s, bound, built, &mut held);
-    }
+    readers_into(s, built, &mut held);
     held
 }
 
-/// Append `first`, the other outstanding generations, and the last published
-/// generation if distinct. The caller holds MAP (read) and then HEAP_SLOTS.
+/// [`readers`] of the top level `s` with `built` (its last published generation in
+/// [`HEAP_SLOTS`]), appended to `held`: the newest, every other outstanding one, and `built`
+/// if neither is it. The caller holds MAP (read) and then HEAP_SLOTS, in that order.
 fn readers_into<T, A: smallvec::Array<Item = Arc<Generation<T>>>>(
     s: &Versions<T>,
-    first: &Arc<Generation<T>>,
     built: Option<&Arc<Generation<T>>>,
     held: &mut smallvec::SmallVec<A>,
 ) {
     let start = held.len();
-    held.push(first.clone());
-    held.extend(s.readers().filter(|g| g.build != first.build).cloned());
+    held.push(s.latest().unwrap().clone());
+    held.extend(s.readers().filter(|g| g.build != s.build).cloned());
     if let Some(g) = built
         && !held[start..].iter().any(|owner| Arc::ptr_eq(owner, g))
     {
@@ -2589,8 +2386,8 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
     list.note_rt_read();
     let pool = ready.copies.gpu;
     if let Some(title) = title {
-        let held = readers(title, list.id());
-        if let Some(s) = held.first().filter(|s| s.top) {
+        let held = readers(title);
+        if let Some(s) = held.first() {
             let binding = (s.gpu, pool + s.range.as_ref().map_or(0, |r| r.at));
             for g in held {
                 keep_generation(list, g);
@@ -3456,7 +3253,7 @@ fn slot_owners(
         for title in titles.iter() {
             if let Some(s) = m.get(&title).filter(|s| s.top) {
                 let g = built.and_then(|b| b.get(&title)).and_then(|shown| shown.generation.as_ref());
-                readers_into(s, s.latest().unwrap(), g, held);
+                readers_into(s, g, held);
             }
         }
     }
@@ -3637,8 +3434,7 @@ struct Job {
     top: bool,
     flags: u32,
     count: u32,
-    /// Bottom level: host addresses. Pending addresses hold stand-ins during
-    /// sizing and stay zero until the recording passes fill them in.
+    /// Bottom level: the geometry descriptions (host addresses).
     geometries: Vec<D3D12_RAYTRACING_GEOMETRY_DESC>,
     /// Bottom level: packed index buffers to decode (geometry, source, triangles, corner swap, ib bytes).
     decodes: Vec<(usize, (u64, u64), u32, bool, u32)>,
@@ -3707,7 +3503,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
         let d = descs as u64 + i * 80;
         let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
         let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8, ready.empty_gpu) {
+        if let Some(mut job) = job(dest, d + 8) {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -3819,14 +3615,10 @@ fn scratch_range(sorted: &[u64], at: u64, left: u64) -> u64 {
 /// then the info type). Asks of another type are counted and not answered (the first of each
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
-    let Some(n) = read::<u32>(d + 0x30).filter(|&n| n != 0) else { return Vec::new() };
-    let Some(at) = read::<u64>(d + 0x38).filter(|&at| at != 0) else { return Vec::new() };
+    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        // Read exactly the destination and type together, excluding the four padding bytes.
-        let Some(entry) = at.checked_add(p * 16) else { break };
-        let Some([lo, hi, kind]) = read::<[u32; 3]>(entry) else { continue };
-        let dest = u64::from(lo) | (u64::from(hi) << 32);
+        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
         if dest == 0 {
             continue;
         }
@@ -3849,31 +3641,6 @@ fn post_asks(d: u64) -> Vec<u64> {
         }
     }
     asks
-}
-
-#[test]
-fn post_asks_preserve_request_order_stride_and_limit() {
-    let mut desc = [0u8; 80];
-    let mut entries = [0xffu8; 1 + 17 * 16];
-    let at = entries[1..].as_ptr() as u64;
-    desc[0x38..0x40].copy_from_slice(&at.to_le_bytes());
-    let d = desc.as_ptr() as u64;
-    assert!(post_asks(d).is_empty());
-
-    let kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
-    let mut expected = Vec::new();
-    for (i, entry) in entries[1..].chunks_exact_mut(16).enumerate() {
-        let dest = if i == 3 { 0 } else { 0x1234_5678_0000_0000u64 + i as u64 * 8 };
-        entry[..8].copy_from_slice(&dest.to_le_bytes());
-        entry[8..12].copy_from_slice(&kind.to_le_bytes());
-        if i < 16 && dest != 0 {
-            expected.push(dest);
-        }
-    }
-    desc[0x30..0x34].copy_from_slice(&17u32.to_le_bytes());
-    assert_eq!(post_asks(desc.as_ptr() as u64), expected);
-    desc[0x38..0x40].fill(0);
-    assert!(post_asks(desc.as_ptr() as u64).is_empty());
 }
 
 /// Answers compacted-size requests on the same submission without recording a BVH build.
@@ -3934,7 +3701,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     for (i, d, dest) in dests {
         #[cfg(not(feature = "diagnostics"))]
         let _ = i;
-        if let Some(mut job) = job(dest, d + 8, ready.empty_gpu) {
+        if let Some(mut job) = job(dest, d + 8) {
             job.flags = rehydrate_flags(job.flags, job.top, ready.rt_host.compact_prebuilt_rt);
             size_job(ready, &mut job);
             #[cfg(feature = "diagnostics")]
@@ -4403,9 +4170,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 }
 
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
-/// structure at `dest`. Use `stand_in` for pending GPU addresses until [`query_job`].
-/// A refused structure loses any host structure it had and returns `None`.
-fn job(dest: u64, inputs: u64, stand_in: u64) -> Option<Job> {
+/// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
+fn job(dest: u64, inputs: u64) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         discard(dest);
@@ -4468,7 +4234,7 @@ fn job(dest: u64, inputs: u64, stand_in: u64) -> Option<Job> {
     }
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, stand_in, &mut copies) {
+        match geometry(at + i * 56, &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap, ib_bytes)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap, ib_bytes));
@@ -4494,126 +4260,28 @@ fn job(dest: u64, inputs: u64, stand_in: u64) -> Option<Job> {
     Some(job)
 }
 
-/// Size a full build before recording assigns the final GPU addresses.
+/// The host's sizes of `job` built in full (an update's scratch beside them), into
+/// [`Job::info`]: the prebuild of the inputs the build will take, with the addresses the
+/// build sets later (transforms, decoded indices and positions, the instances) present.
 fn size_job(ready: &Ready, job: &mut Job) {
-    query_job(job, ready.empty_gpu, |inputs, info| {
-        // SAFETY: the descriptions live through the call. D3D12 reads no GPU address.
-        unsafe {
-            ready
-                .device
-                .GetRaytracingAccelerationStructurePrebuildInfo(inputs, info)
-        };
-    });
-}
-
-fn query_job(
-    job: &mut Job,
-    stand_in: u64,
-    query: impl FnOnce(
-        &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS,
-        &mut D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
-    ),
-) {
-    let instances = if job.top && job.count > 0 {
-        stand_in
-    } else {
-        0
-    };
-    // Recording fills in GPU addresses but preserves the presence of each
-    // transform. Only presence, never the stand-in address, enters the hash.
-    job.geom_sig = geom_signature(job.top, job.count, &job.geometries);
-    let inputs = host_inputs(
-        job.top,
-        job.flags & !PERFORM_UPDATE,
-        job.count,
-        &job.geometries,
-        instances,
-    );
-    query(&inputs, &mut job.info);
-
-    // Remove only the stand-ins. A packed index buffer with zero triangles
-    // may have no decode allocation to replace its address during recording.
+    let stand_in = ready.empty_gpu;
+    let mut geometries = job.geometries.clone();
     for g in job.transforms.iter().map(|t| t.0) {
-        job.geometries[g].Anonymous.Triangles.Transform3x4 = 0;
+        geometries[g].Anonymous.Triangles.Transform3x4 = stand_in;
     }
     for g in job.decodes.iter().map(|d| d.0) {
-        job.geometries[g].Anonymous.Triangles.IndexBuffer = 0;
+        geometries[g].Anonymous.Triangles.IndexBuffer = stand_in;
     }
     for g in job.positions.iter().map(|p| p.0) {
-        job.geometries[g]
-            .Anonymous
-            .Triangles
-            .VertexBuffer
-            .StartAddress = 0;
+        geometries[g].Anonymous.Triangles.VertexBuffer.StartAddress = stand_in;
     }
-}
-
-#[cfg(test)]
-mod prebuild_tests {
-    use super::*;
-
-    #[test]
-    fn sizing_borrows_the_job_and_clears_only_pending_addresses() {
-        const STAND_IN: u64 = 0x1000;
-        // Two triangle descriptions with no title buffers. Only the second has a transform.
-        let transform = [0u32; 12];
-        let mut descriptions = [[0u64; 7]; 2];
-        for desc in &mut descriptions {
-            desc[2] = (DXGI_FORMAT_R32G32B32_FLOAT.0 as u64) << 32;
-        }
-        descriptions[1][1] = transform.as_ptr() as u64;
-        let flags = ALLOW_UPDATE | PERFORM_UPDATE;
-        let header = [
-            1 | (u64::from(flags) << 32),
-            2,
-            descriptions.as_ptr() as u64,
-        ];
-        let mut job = job(0, header.as_ptr() as u64, STAND_IN).unwrap();
-        // Simulate direct buffers beside a zero-triangle decode and quantised positions.
-        job.geometries[0].Anonymous.Triangles.IndexBuffer = 0x2000;
-        job.geometries[0]
-            .Anonymous
-            .Triangles
-            .VertexBuffer
-            .StartAddress = 0x3000;
-        job.geometries[1].Anonymous.Triangles.IndexBuffer = STAND_IN;
-        job.geometries[1]
-            .Anonymous
-            .Triangles
-            .VertexBuffer
-            .StartAddress = STAND_IN;
-        job.decodes.push((1, (0, 0), 0, false, 0));
-        job.positions.push((1, (0, 0), 3, 8));
-
-        let ptr = job.geometries.as_ptr();
-        let addresses = |desc: &D3D12_RAYTRACING_GEOMETRY_DESC| {
-            // SAFETY: the fixture contains only triangles.
-            let t = unsafe { desc.Anonymous.Triangles };
-            (t.Transform3x4, t.IndexBuffer, t.VertexBuffer.StartAddress)
-        };
-        let signature = geom_signature(false, 2, &job.geometries);
-        query_job(&mut job, STAND_IN, |inputs, info| {
-            assert_eq!(
-                inputs.Type,
-                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
-            );
-            assert_eq!(inputs.NumDescs, 2);
-            assert_eq!(inputs.Flags.0 as u32 & PERFORM_UPDATE, 0);
-            // SAFETY: bottom-level inputs use the job's live array of two descriptions.
-            let descs = unsafe { inputs.Anonymous.pGeometryDescs };
-            assert_eq!(descs, ptr);
-            // SAFETY: the second description lives through this callback.
-            let second = unsafe { &*descs.add(1) };
-            assert_eq!(addresses(second), (STAND_IN, STAND_IN, STAND_IN));
-            info.ScratchDataSizeInBytes = 512;
-        });
-        assert_eq!(job.info.ScratchDataSizeInBytes, 512);
-        assert_eq!(job.flags, flags);
-        assert_eq!(job.geom_sig, signature);
-        assert_eq!(addresses(&job.geometries[0]), (0, 0x2000, 0x3000));
-        assert_eq!(addresses(&job.geometries[1]), (0, 0, 0));
-        assert_ne!(geom_signature(false, 2, &job.geometries), signature);
-    }
+    let instances = if job.top && job.count > 0 { stand_in } else { 0 };
+    // Recording fills in GPU addresses but preserves the presence of each
+    // transform. Only presence, never the stand-in address, enters the hash.
+    job.geom_sig = geom_signature(job.top, job.count, &geometries);
+    let inputs = host_inputs(job.top, job.flags & !PERFORM_UPDATE, job.count, &geometries, instances);
+    // SAFETY: inputs whose descriptions live through the call; D3D12 reads no address.
+    unsafe { ready.device.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut job.info) };
 }
 
 thread_local! {
@@ -4666,35 +4334,12 @@ struct Header {
     descs: u64,
 }
 
-// Plain integer fields only. The size checks below rule out padding, so
-// each record can be copied with one guarded read, even at an unaligned source.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct BuildInput {
-    kind: u32,
-    flags: u32,
-    count: u32,
-    layout: u32,
-    descs: u64,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct TriangleInput {
-    transform: u64,
-    index_format: u32,
-    vertex_format: u32,
-    indices: u32,
-    vertices: u32,
-    ib: u64,
-    vb: u64,
-    stride_word: u64,
-}
-
-const _: () = assert!(size_of::<BuildInput>() == 24 && size_of::<TriangleInput>() == 48);
-
 fn header(at: u64) -> Result<Header, Refusal> {
-    let BuildInput { kind, flags, count, layout, descs } = read(at).ok_or(Refusal::Unreadable)?;
+    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
+        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
+    else {
+        return Err(Refusal::Unreadable);
+    };
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
@@ -4730,13 +4375,17 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    // Reject procedural entries before touching the triangle-specific fields.
-    if read::<u32>(g).ok_or(Refusal::Unreadable)? != 0 {
+    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
+    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
+    if r(g)? != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = read::<u32>(g + 4).ok_or(Refusal::Unreadable)?;
-    let TriangleInput { transform, index_format, vertex_format, indices, vertices, ib, vb, stride_word } =
-        read(g + 8).ok_or(Refusal::Unreadable)?;
+    let flags = r(g + 4)?;
+    let transform = r64(g + 8)?;
+    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
+    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
+    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
+    let stride_word = r64(g + 48)?;
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -4774,42 +4423,6 @@ fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
         },
     };
     Ok(Described { desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap })
-}
-
-#[cfg(test)]
-mod input_record_tests {
-    use super::*;
-
-    #[test]
-    fn unaligned_build_header_keeps_full_addresses_and_layout_rules() {
-        let mut data = [0u8; 25];
-        data[5..9].copy_from_slice(&0xffu32.to_le_bytes());
-        data[13..17].copy_from_slice(&1u32.to_le_bytes());
-        let address = 0x1234_5678_90ab_cdefu64;
-        data[17..].copy_from_slice(&address.to_le_bytes());
-        let h = header(data[1..].as_ptr() as u64).unwrap();
-        assert!(h.top);
-        assert_eq!((h.flags, h.count, h.descs), (0x3f, 0, address));
-        data[9] = 1;
-        assert_eq!(header(data[1..].as_ptr() as u64).err(), Some(Refusal::Layout));
-        assert_eq!(header(0).err(), Some(Refusal::Unreadable));
-    }
-
-    #[test]
-    fn triangle_fields_keep_console_offsets_and_format_conversion() {
-        let words = [0u32, 7, 1, 2, 53, 16, 11, 19, 3, 4, 5, 6, 0x8008, 0];
-        let d = describe(words.as_ptr() as u64, 512).unwrap();
-        assert_eq!((d.transform, d.ib, d.vb), (0x2_00000001, 0x4_00000003, 0x6_00000005));
-        assert_eq!((d.index_format, d.vertex_format, d.indices, d.vertices), (53, 16, 11, 19));
-        assert_eq!((d.stride, d.swap, d.desc.Flags.0), (8, true, 3));
-        // SAFETY: describe produced a triangle descriptor.
-        let tri = unsafe { d.desc.Anonymous.Triangles };
-        assert_eq!((tri.IndexCount, tri.VertexCount, tri.VertexBuffer.StrideInBytes), (9, 19, 12));
-        assert_eq!((tri.Transform3x4, tri.IndexBuffer, tri.VertexBuffer.StartAddress), (512, 512, 512));
-        let procedural = 1u32;
-        assert_eq!(describe(&raw const procedural as u64, 0).err(), Some(Refusal::Procedural));
-        assert_eq!(describe(0, 0).err(), Some(Refusal::Unreadable));
-    }
 }
 
 /// Keep the traversal preference consistent between sizing, builds and updates.
@@ -5164,15 +4777,14 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
     }
 }
 
-/// A geometry description (56 bytes) at `g` in host form with stand-ins for pending
-/// addresses, the packed index buffer to decode for it: (host address and bias, triangles,
+/// A geometry description (56 bytes) at `g` in host form ([`describe`], with the build's
+/// addresses), the packed index buffer to decode for it: (host address and bias, triangles,
 /// corner swap), the quantised positions to decode for it: (host address and bias of the
 /// header, stride), its transform (title address, the 48 bytes there now; the description's
 /// `Transform3x4` is set by [`place_transforms`]), and its title side.
 #[allow(clippy::type_complexity)]
 fn geometry(
     g: u64,
-    stand_in: u64,
     copies: &mut Vec<(Arc<crate::shadow::Shadow>, u64, u64)>,
 ) -> Result<
     (
@@ -5184,18 +4796,8 @@ fn geometry(
     ),
     Refusal,
 > {
-    let Described {
-        mut desc,
-        index_format,
-        vertex_format,
-        transform,
-        indices,
-        vertices,
-        ib,
-        vb,
-        stride,
-        swap,
-    } = describe(g, stand_in)?;
+    let Described { mut desc, index_format, vertex_format, transform, indices, vertices, ib, vb, stride, swap } =
+        describe(g, 0)?;
     let comp = component(vertex_format).ok_or(Refusal::VertexFormat)?;
     let mut copy_of = |at: u64, len: u64| -> Result<u64, Refusal> {
         let c = crate::shadow::find(at, len).ok_or(Refusal::NoCopy)?;
@@ -5238,7 +4840,7 @@ fn geometry(
             let header = gpu - HEADER;
             // (the decoded buffer's address is set when it is made)
             positions = Some(((header & !15, header & 15), stride as u32));
-            stand_in
+            0
         } else {
             gpu
         }
@@ -5270,15 +4872,13 @@ fn geometry(
                 return Err(Refusal::Alignment);
             }
             // (the decoded buffer's address is set when it is made)
-            (
-                stand_in,
-                Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)),
-            )
+            (0, Some(((gpu & !15, gpu & 15), indices / 3, swap, ib_bytes)))
         }
     };
     // SAFETY: triangle descriptions (`describe` makes only those).
     unsafe {
         let t = &mut desc.Anonymous.Triangles;
+        t.Transform3x4 = 0;
         t.IndexBuffer = index_gpu;
         t.VertexBuffer.StartAddress = vertex_gpu;
     }
@@ -9193,7 +8793,7 @@ mod cpu_overhaul_tests {
     use super::{
         AcceptedBuild, COPY_ACCESS, DestBatch, HEAP_SLOTS, ListAccess, LiveCache, PostCopyBarriers, PublishedInto,
         Recordings, SLOTS_EPOCH, Shown, SlotNow, Structure, Titles, Versions, heap_slots_mut, map, map_read,
-        direct_readers, publish_builds, readers_into, slot_owners, slots_snapshot, still_previous,
+        publish_builds, readers_into, slot_owners, slots_snapshot, still_previous,
     };
     use std::collections::BTreeMap;
     use std::sync::Arc;
@@ -9228,37 +8828,6 @@ mod cpu_overhaul_tests {
         assert_eq!(all, (0..40u64).map(|i| i * 0x100).collect::<Vec<_>>());
     }
 
-    #[test]
-    fn direct_trace_ignores_a_foreign_first_build_until_submission() {
-        let mut v = Versions::<u32>::new();
-        let first = v.record_on(1, false, 10);
-        assert!(direct_readers(&v, 20, None).is_empty());
-        assert!(Arc::ptr_eq(&direct_readers(&v, 10, None)[0], &first));
-        v.submit(&first, false).unwrap();
-        assert!(Arc::ptr_eq(&direct_readers(&v, 20, None)[0], &first));
-    }
-
-    #[test]
-    fn direct_trace_binds_its_own_or_submitted_tlas_and_keeps_all_owners() {
-        // A TLAS address and its companion instance array must come from the same build.
-        let mut v = Versions::<(u64, u64)>::new();
-        let submitted = v.record_on((0x1000, 16), false, 10);
-        v.submit(&submitted, false).unwrap();
-        // An in-place rebuild can reuse both addresses but has different owners.
-        let own = v.record_on(submitted.data, false, 20);
-        let foreign = v.record_on((0x2000, 48), true, 30);
-        let held = direct_readers(&v, 20, Some(&submitted));
-        assert!(Arc::ptr_eq(&held[0], &own));
-        assert_eq!(held.len(), 3);
-        assert!(held.iter().any(|g| Arc::ptr_eq(g, &foreign)));
-        assert!(held.iter().any(|g| Arc::ptr_eq(g, &submitted)));
-        assert!(Arc::ptr_eq(&direct_readers(&v, 40, None)[0], &submitted));
-        v.take_pending(&foreign).unwrap();
-        assert!(Arc::ptr_eq(&direct_readers(&v, 20, None)[0], &own));
-        v.take_pending(&own).unwrap();
-        assert!(Arc::ptr_eq(&direct_readers(&v, 20, None)[0], &submitted));
-    }
-
     /// The batched readers keep the newest, every other outstanding
     /// generation and the published one, each once.
     #[test]
@@ -9268,7 +8837,7 @@ mod cpu_overhaul_tests {
         assert!(v.submit(&a, false).is_some());
         let b = v.record_on(2u32, false, 2);
         let mut held: smallvec::SmallVec<[Arc<super::Generation<u32>>; 8]> = smallvec::SmallVec::new();
-        readers_into(&v, v.latest().unwrap(), Some(&a), &mut held);
+        readers_into(&v, Some(&a), &mut held);
         assert_eq!(held.len(), 2);
         assert!(Arc::ptr_eq(&held[0], &b));
         assert!(Arc::ptr_eq(&held[1], &a));
@@ -9276,7 +8845,7 @@ mod cpu_overhaul_tests {
         let mut w: Versions<u32> = Versions::new();
         let c = w.record_on(3u32, false, 1);
         let published = Arc::new(super::Generation { allocation: 0, build: 0, list: 0, data: 9u32 });
-        readers_into(&w, w.latest().unwrap(), Some(&published), &mut held);
+        readers_into(&w, Some(&published), &mut held);
         assert_eq!(held.len(), 4);
         assert!(Arc::ptr_eq(&held[2], &c));
         assert!(Arc::ptr_eq(&held[3], &published));

@@ -102,17 +102,6 @@ impl BurstTimer {
         self.allowed = Some(now + Self::COOLDOWN);
     }
 
-    /// Runs a scheduled inspection. With proactive checks, a scheduled scan
-    /// can outlast an armed debounce: keep PENDING for mappings created
-    /// during the scan, but restart the cooldown when it ends so a second
-    /// walk does not follow immediately. Other modes leave the timer alone.
-    fn scheduled(&mut self, proactive: bool, now: impl FnOnce() -> Instant, inspect: impl FnOnce()) {
-        inspect();
-        if proactive {
-            self.completed(now());
-        }
-    }
-
     // A proactive pass neither consumes a scheduled look nor restarts the
     // pressure sample interval. After the last look, park until notified.
     fn wait(&mut self, until: Option<Instant>, mut inspect: impl FnMut()) {
@@ -162,17 +151,6 @@ impl Schedule {
             Self::Automatic | Self::Pressure | Self::Report => 60,
             Self::Seconds(n) => n,
         })
-    }
-
-    /// Pull the very first automatic/pressure look forward to 15 s so large
-    /// NVIDIA DXCache mappings are trimmed promptly during startup compiles
-    /// instead of sitting in the working set for a full minute.
-    fn look_interval(self, look: u32, adaptive: bool) -> Duration {
-        if look == 1 && adaptive {
-            Duration::from_secs(15)
-        } else {
-            self.interval()
-        }
     }
 
     fn adaptive(self, allowed: bool) -> bool {
@@ -370,6 +348,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     }
     let trim = schedule != Schedule::Report;
+    let every = schedule.interval();
     let trial = adaptive && schedule == Schedule::Pressure;
     let step = Duration::from_millis(if trial { 500 } else { 1000 });
     let inspect = |look: Option<u32>, early: bool| {
@@ -465,7 +444,6 @@ fn run(schedule: Schedule, mut adaptive: bool) {
     let proactive = adaptive;
     let mut bursts = BurstTimer::default();
     for look in 1..=LOOKS {
-        let every = schedule.look_interval(look, adaptive);
         let mut sleep = |dt| {
             if proactive {
                 bursts.wait(Some(Instant::now() + dt), || inspect(None, false));
@@ -494,7 +472,7 @@ fn run(schedule: Schedule, mut adaptive: bool) {
         if early {
             tracing::info!(look, "driver shader cache: advancing check under sustained startup RAM pressure");
         }
-        bursts.scheduled(proactive, Instant::now, || inspect(Some(look), early));
+        inspect(Some(look), early);
         adaptive &= schedule.keep_waiting(look, early);
         PRESSURE_CHECK.store(adaptive, Ordering::Relaxed);
     }
@@ -857,36 +835,6 @@ mod tests {
     }
 
     #[test]
-    fn scheduled_scan_restarts_cooldown_for_a_pending_burst() {
-        let mut timer = BurstTimer::default();
-        let start = Instant::now();
-        timer.completed(start);
-        assert_eq!(timer.delay(start, true), Some(BurstTimer::COOLDOWN));
-        // A scheduled inspection finishes just before the old deadline.
-        let old_due = start + BurstTimer::COOLDOWN;
-        let finish = old_due - Duration::from_millis(10);
-        let mut ran = false;
-        timer.scheduled(true, || finish, || ran = true);
-        assert!(ran);
-        let due = finish + BurstTimer::COOLDOWN;
-        assert_eq!(timer.delay(old_due, true), Some(due - old_due));
-        assert_eq!(timer.delay(due, true), Some(Duration::ZERO));
-    }
-
-    #[test]
-    fn scheduled_scan_leaves_the_timer_alone_without_proactive_checks() {
-        let mut timer = BurstTimer::default();
-        let start = Instant::now();
-        timer.completed(start);
-        assert_eq!(timer.delay(start, true), Some(BurstTimer::COOLDOWN));
-        let old_due = start + BurstTimer::COOLDOWN;
-        let mut ran = false;
-        timer.scheduled(false, || old_due - Duration::from_millis(10), || ran = true);
-        assert!(ran);
-        assert_eq!(timer.delay(old_due, true), Some(Duration::ZERO));
-    }
-
-    #[test]
     fn uncached_bursts_have_a_fixed_deadline_and_a_trailing_check() {
         let mut timer = BurstTimer::default();
         let start = Instant::now();
@@ -914,16 +862,12 @@ mod tests {
         for schedule in [Schedule::Automatic, Schedule::Pressure] {
             assert!(schedule.adaptive(true));
             assert!(!schedule.adaptive(false));
-            assert_eq!(schedule.look_interval(1, true), Duration::from_secs(15));
-            assert_eq!(schedule.look_interval(2, true), Duration::from_secs(60));
-            assert_eq!(schedule.look_interval(1, false), Duration::from_secs(60));
         }
         assert!(!Schedule::Automatic.keep_waiting(1, false));
         for (value, secs) in [("report", 60), ("60", 60), ("8", 8), ("2", 2)] {
             let schedule = Schedule::parse(Some(value)).unwrap();
             assert!(!schedule.adaptive(true));
             assert_eq!(schedule.interval(), Duration::from_secs(secs));
-            assert_eq!(schedule.look_interval(1, false), Duration::from_secs(secs));
             assert_eq!(schedule == Schedule::Report, value == "report");
         }
         for value in ["0", "off", "", "invalid"] {

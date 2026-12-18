@@ -207,14 +207,14 @@ enum Command {
     /// using the exact same host device limits and cache key as `larp run`.
     PrepareShaders {
         paths: Vec<PathBuf>,
-        /// Prepare gameplay compute pipelines and recorded quad shaders (alias for full).
+        /// Also warm host D3D12 pipelines for each translated shader (alias for full).
         #[arg(long, conflicts_with = "prepare_mode")]
         pipelines: bool,
         /// Choose offline preparation. Without either flag, only translate shaders.
         #[arg(long, value_enum)]
         prepare_mode: Option<translate::PrepareMode>,
-        /// Translation workers. Hardware pipeline builds also respect CPU and
-        /// memory limits, with at most 24 compiles at once (8 on AMD).
+        /// Worker threads. Pipeline checks default to 3/4 of logical CPUs,
+        /// capped at 24 (8 on AMD). Low memory can reduce concurrency.
         #[arg(long)]
         jobs: Option<usize>,
     },

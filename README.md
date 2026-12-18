@@ -1,41 +1,12 @@
 # vodka-slim
 
-> **vodka-slim is paused while it is being reworked.** Its downloads and updates are hidden for now, so the install links below do not work. Please use [main VODKA](https://github.com/skuza-oss/vodka/releases/latest) in the meantime: v0.7.7 has its own improvements for 8 GB cards.
+> **vodka-slim is being reworked.** Earlier versions are hidden. Its first new version, [v0.7.7-slim.2](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.2), is a test build: main VODKA v0.7.7 with two small fixes. Download it from that page, because the install links below only work for a full release.
 
-**[VODKA](https://github.com/skuza-oss/vodka) tuned for 8 GB graphics cards: lower VRAM use, and detail kept where you look.**
+**[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few tested fixes for long sessions.**
 
 [Install](#install) · [What's different](#whats-different) · [Report a result or a bug](https://github.com/pitxyqq/vodka-slim/issues/new/choose) · [Upstream VODKA](https://github.com/skuza-oss/vodka)
 
-VODKA runs an Xbox Series title on a PC, and its memory budgets suit larger cards. On 8 GB it can run past what Windows allows, and then come hitches, blurry textures or a crash. vodka-slim keeps VRAM use lower and gives up distant detail before anything close to you.
-
-It is an unofficial fork of VODKA by **skuza**, kept in step with upstream releases. You need your own copy of the game: no game files are included.
-
-## Does it help?
-
-| Test | Stock VODKA | With the VRAM changes |
-|---|---|---|
-| Peak VRAM, RTX 3060 Ti 8 GB | 6687 MB | **6280 MB** |
-| Least VRAM left before the limit | 493 MB | **820 MB** |
-| Median FPS | 21.4 | 21.5 |
-
-[Measured independently](https://github.com/skuza-oss/vodka/pull/3040#issuecomment-7749263045) on v0.7.5 with [#3040](https://github.com/skuza-oss/vodka/pull/3040), the VRAM part of this fork: same save and route, one run each. It saves memory rather than raising the frame rate.
-
-v0.7.6-slim.4 adds more on top of that. In its first 36-minute session on an RTX 5060 8 GB, VRAM was at or over the limit 11% of the time, against 43% in the session before it on the previous version. Those two sessions took **different routes**, so treat this as a first impression, not a benchmark. [Your numbers](https://github.com/pitxyqq/vodka-slim/issues/new/choose) are welcome, good or bad.
-
-### Why staying under the limit matters
-
-From the logs of four play sessions (about 3 hours) with vodka-slim on an RTX 5060 8 GB:
-
-| VRAM against the limit Windows sets | Average FPS | Draws per frame |
-|---|---|---|
-| 200 MB or more free | **28.3** | 4925 |
-| 0 to 200 MB free | 25.9 | 4528 |
-| 0 to 200 MB over | 22.8 | 5764 |
-| 200 MB or more over | **19.2** | 5546 |
-
-Frame rate falls as the card runs over its limit, which is what this fork works to prevent. This compares moments within vodka-slim (slim.4 and slim.5), **not vodka-slim with stock VODKA**, and the scenes over the limit were somewhat heavier. Long sessions could still go over it. Slim.6 and the slim.9 test build address that, but have not been measured yet.
-
-<sub>RTX 5060 8 GB, Core i5-14400F, 32 GB RAM, Windows 11, 1080p, Series S profile, DLSS Quality, 2x frame generation, Reflex, 30 FPS cap. FPS is before frame generation. 278 samples of 900 frames each, leaving out the first 3 minutes of each session and menus.</sub>
+It is an unofficial fork of VODKA by **skuza**. From v0.7.7-slim.2 on it is upstream's release with only a few small changes, each with a reason from real play logs. Earlier versions carried many more changes. Since VODKA v0.7.7 fixed most of the same problems itself, played side by side upstream ran steadier, so those changes were dropped. You need your own copy of the game: no game files are included.
 
 **Is it for you?**
 - **Yes:** an NVIDIA RTX card with 8 GB. It is developed on an RTX 5060 8 GB with the Series S profile.
@@ -85,11 +56,23 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 
 ## What's different
 
-1. **VRAM stays closer to the limit Windows sets.** Memory pools stop growing earlier, idle copies move to system RAM and empty memory is released.
-2. **Nearby detail goes last.** Distant textures are reduced before faces, interiors and anything close.
-3. **Visual trade-offs can be undone.** Anything turned down by default has an environment variable to turn it back on.
+Everything else is upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releases/tag/v0.7.7), unchanged.
 
-Fixes that prove out here are offered to upstream, such as [#3040](https://github.com/skuza-oss/vodka/pull/3040) and [#1822](https://github.com/skuza-oss/vodka/pull/1822).
+1. **Near textures come back sooner.** When VRAM runs short, VODKA blurs distant textures first and near ones last. On an 8 GB card it could keep near textures blurred for minutes after the memory was free again. Now they recover in about half the time. This change is offered to upstream as [#3040](https://github.com/skuza-oss/vodka/pull/3040).
+2. **No running out of descriptor slots in long sessions.** v0.7.7 could keep taking new slots in busy scenes until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). On the test PC, a 2-hour session reached 75%. This is upstream's open fix [#3999](https://github.com/skuza-oss/vodka/pull/3999) by HombaGay420, included early.
+3. **The launcher** updates from this repository, and can switch to main VODKA and back.
+
+<details>
+<summary>Added in v0.7.7-slim.2</summary>
+
+A fresh start on upstream's v0.7.7 with the two fixes above, replacing everything earlier versions changed in the game itself. It passes upstream's tests and the launcher's, but has not been played yet.
+
+</details>
+
+<details>
+<summary>Earlier versions (before v0.7.7-slim.2)</summary>
+
+These notes describe changes that are no longer included.
 
 <details>
 <summary>Added in v0.7.7-slim.1</summary>
@@ -195,6 +178,8 @@ This update passes `cargo check` and the `larp-gpu` (1317), `larp-hle` (510) and
 - **Launcher “Run as larp.exe” alias for clip recorders** ([#1822](https://github.com/skuza-oss/vodka/pull/1822)): opt-in hard-link alias so Medal labels clips correctly; launcher updates renew it (from v0.7.6-slim.6 on), never deletes a foreign `larp.exe`, and mirrors the GPU preference and shader-heap profile to the alias path.
 - **Checked small fixes:** #2600 (texture-reader test), #2327 (zero-budget pressure samples), #2306 (F9 over-budget readout), #2770 (compaction allocations), #2886 (descriptor snapshot leak), #2329 (allocator leases), #2557 (launcher budget floor), #2311 (pending-copy heap-growth accounting), #2976 (pending pipeline records).
 - **Enhanced low-VRAM tier:** earlier target stop, tighter placement/categories, and faster copy/heap unloading in the over-budget zone.
+
+</details>
 
 </details>
 

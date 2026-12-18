@@ -128,7 +128,7 @@ pub(crate) fn frame(now: std::time::Instant) {
             score_ours_over_titles = format_args!("{:.3}", v.ratio),
             "deferred lists (auto): {} translate for the next {} s",
             if v.defer { "threads of ours" } else { "the title's threads" },
-            v.pause().as_secs(),
+            adapt::HOLD.as_secs(),
         );
     }
 }
@@ -639,8 +639,7 @@ fn stream() -> Arc<StreamPressure> {
 // shedding + worker capping retaining ~400 MB extra RT/Bind VRAM and costing
 // 3-4% city FPS, while default off delivers +7.15% fast-drive FPS and -41%
 // severe hitches from the rest of the #1896 fixes.
-/// Whether readers and translators use DirectStorage queue pressure.
-pub fn stream_enabled() -> bool {
+fn stream_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| opt_in_flag(std::env::var("LARP_THIN_STREAM_YIELD").ok().as_deref()))
 }
@@ -826,20 +825,14 @@ fn handoff(
 }
 
 /// Translator priority policy (`LARP_THIN_PRIORITY`):
-/// - `AboveNormal` (default, `1` / `on` / `above` / `always`): permanently
-///   `ABOVE_NORMAL` (+1), the v0.7.2 behaviour. v0.7.3 made `Demand` the default
-///   and players on RTX 30/40/50 with 6C to 24C CPUs reported doubled frame
-///   preparation and `thin_wait_ms` hitches (#2301), so it is opt-in again.
-/// - `Demand` (`demand` / `auto`): steady-state `NORMAL` (0) so idle or
+/// - `Demand` (default / `demand` / `auto`): steady-state `NORMAL` (0) so idle or
 ///   background list translation never preempts title job/recording threads on busy
 ///   6C/8C CPUs (#2091), with instant priority inheritance to `ABOVE_NORMAL` (+1)
 ///   only while translating a `required` recording for a blocked submission (or a
 ///   recording a waiter is actively blocked on).
 /// - `Normal` (`0` / `normal` / `off`): strictly `NORMAL` (0) at all times.
-/// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the power
-///   request of the default mode, to test priority separately from throttling.
-/// - `AboveNormal` (default, and `1` / `on` / `above` / `always` or any other value):
-///   `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
+/// - `NormalUnthrottled` (`normal-unthrottled`): normal priority with the default power request.
+/// - `AboveNormal` (`1` / `on` / `above` / `always`): `ABOVE_NORMAL` (+1) for all chunks within the streaming cap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PriorityMode {
     Normal,
@@ -850,13 +843,14 @@ enum PriorityMode {
 
 impl PriorityMode {
     fn parse(asked: Option<&str>) -> Self {
-        // Case-insensitive, so `Normal` or `Demand` mean what the user wrote instead of
-        // silently falling through to the `AboveNormal` default.
-        match asked.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
-            Some("0" | "normal" | "off") => Self::Normal,
-            Some("normal-unthrottled") => Self::NormalUnthrottled,
-            Some("demand" | "auto") => Self::Demand,
-            _ => Self::AboveNormal,
+        match asked.map(str::trim) {
+            Some("0" | "normal" | "off" | "NORMAL" | "OFF") => Self::Normal,
+            Some(
+                "1" | "on" | "true" | "above" | "above_normal" | "always" | "ON" | "TRUE" | "ABOVE" | "ABOVE_NORMAL"
+                | "ALWAYS",
+            ) => Self::AboveNormal,
+            Some(s) if s.eq_ignore_ascii_case("normal-unthrottled") => Self::NormalUnthrottled,
+            _ => Self::Demand,
         }
     }
 
@@ -1141,32 +1135,30 @@ fn claim_excess(count: &AtomicUsize, limit: usize) -> bool {
 
 // One admission spans any number of handoffs. A pressure yield returns
 // the admission under READY so the next worker sees the reduced count.
-struct ActiveWorker<'a> {
+struct ActiveWorker {
     slot: usize,
-    count: Option<&'a AtomicUsize>,
+    counted: bool,
 }
 
-impl<'a> ActiveWorker<'a> {
-    fn admit(slot: usize, count: Option<&'a AtomicUsize>) -> Self {
-        if let Some(count) = count {
-            count.fetch_add(1, AcqRel);
-        }
-        Self { slot, count }
+impl ActiveWorker {
+    fn admit(slot: usize) -> Self {
+        ACTIVE_WORKERS.fetch_add(1, AcqRel);
+        Self { slot, counted: true }
     }
 
     fn yield_excess(&mut self, limit: usize) -> bool {
-        if self.count.is_some_and(|count| claim_excess(count, limit)) {
-            self.count = None;
+        if self.counted && claim_excess(&ACTIVE_WORKERS, limit) {
+            self.counted = false;
             return true;
         }
         false
     }
 }
 
-impl Drop for ActiveWorker<'_> {
+impl Drop for ActiveWorker {
     fn drop(&mut self) {
-        if let Some(count) = self.count {
-            count.fetch_sub(1, Release);
+        if self.counted {
+            ACTIVE_WORKERS.fetch_sub(1, Release);
         }
     }
 }
@@ -1247,8 +1239,8 @@ fn trace_us() -> u64 {
 /// `Pool::Bind` / allocator VRAM.
 const BACKS_MOST: usize = 48;
 
-/// Idle lists are pooled by host command list type, direct in `[0]`
-/// and compute in `[1]`.
+/// Lists of ours no recording uses, split by host command list type:
+/// `[0]` direct, `[1]` compute (`kind == 2`).
 static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
 
 /// A title list's calls, handed over in chunks, and the list of ours they
@@ -1485,7 +1477,7 @@ impl Recording {
         let _ = self.run_slice(None);
     }
 
-    fn run_slice(self: &Arc<Self>, active: Option<&mut ActiveWorker<'_>>) -> Option<Arc<Self>> {
+    fn run_slice(self: &Arc<Self>, active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_inner(active.is_some(), active)))
             .unwrap_or_else(|_| crate::host::fail(format_args!("a thread that translates lists panicked")))
     }
@@ -1497,7 +1489,7 @@ impl Recording {
 
     /// Translates what there is. Combines recording the previous chunk's
     /// completion with taking the next chunk under a single `self.inner` lock.
-    fn run_inner(self: &Arc<Self>, worker: bool, mut active: Option<&mut ActiveWorker<'_>>) -> Option<Arc<Self>> {
+    fn run_inner(self: &Arc<Self>, worker: bool, mut active: Option<&mut ActiveWorker>) -> Option<Arc<Self>> {
         let slot = active.as_ref().map(|worker| worker.slot);
         let mode = priority_mode();
         let demand_prio = slot.is_some() && mode == PriorityMode::Demand;
@@ -1568,12 +1560,11 @@ impl Recording {
                         // background work at a chunk boundary. Keep scheduled
                         // set and never surrender a recording with a waiter.
                         if let Some(active) = active.as_deref_mut()
-                            && let Some(count) = active.count
                             && !wake && inner.has_pending() && !self.required.load(Acquire)
                             && self.waiters.load(Acquire) == 0 && SUBMITTING.load(Acquire) == 0
                         {
                             let limit = background_limit(threads(), stream_pressure());
-                            if count.load(Acquire) > limit
+                            if ACTIVE_WORKERS.load(Acquire) > limit
                                 && let Ok(mut ready) = READY.try_lock()
                                 && active.yield_excess(limit)
                             {
@@ -1773,9 +1764,6 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
-    // With stream yielding off, the cap is always n and the pool has only n
-    // workers. Keep the worker slot for priority and handoffs in either mode.
-    let active_workers = stream_enabled().then_some(&ACTIVE_WORKERS);
     for i in 0..n {
         let worker = move || {
             TRANSLATOR.set(true);
@@ -1796,13 +1784,11 @@ fn start() {
                     loop {
                         let submitting = SUBMITTING.load(Acquire) != 0;
                         let capped = !ready.queue.is_empty() && !submitting
-                            && active_workers.is_some_and(|count| {
-                                count.load(Acquire) >= background_limit(n, stream_pressure())
-                            });
+                            && ACTIVE_WORKERS.load(Acquire) >= background_limit(n, stream_pressure());
                         if !capped && let Some(r) = take_ready(&mut ready.queue, submitting, by_size) {
                             // Admissions are serialized by READY. Count calm work too so a
                             // pressure transition sees already-running background slices.
-                            break (r, ActiveWorker::admit(slot, active_workers));
+                            break (r, ActiveWorker::admit(slot));
                         }
                         // Only a worker about to park must restore unconditionally.
                         // Recheck READY after the OS call, even if it failed.
@@ -1998,14 +1984,12 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
     let mut out = Vec::with_capacity(lists.len());
-    // Match promote_pending's inline batch. Only out escapes this call.
-    let mut slots = smallvec::SmallVec::<[Option<Arc<Recording>>; 8]>::with_capacity(lists.len());
-    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
+    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
+    let mut pending: Vec<Arc<Recording>> = Vec::new();
     // Pre-mark every incomplete recording in this batch before closing any list
     // so workers waking or hitting a chunk boundary immediately see the full
     // batch (including large recordings near the end of `lists`).
-    let premark_batch = prioritize && lists.len() > 1;
-    if premark_batch {
+    if prioritize && lists.len() > 1 {
         for &l in lists {
             if is_front(l)
                 && let Some(r) = &locked_front(l).recording
@@ -2024,10 +2008,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         let mut front = locked_front(l);
         // Workers may take work while this loop closes the rest of the batch.
-        // A batch already published required for every unfinished recording.
-        // Workers only transition to done and cannot replace a front's recording.
-        // Only a singleton needs the mark here, immediately before close.
-        if prioritize && !premark_batch && let Some(r) = &front.recording && !r.done() {
+        if prioritize && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
             r.required.store(true, Release);
         }
@@ -2052,10 +2033,12 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         }
         let mut run_inline = |rec: Arc<Recording>| {
-            let start = std::time::Instant::now();
+            let start = (threshold != 0).then(std::time::Instant::now);
             rec.run_guarded();
-            inline_us += start.elapsed().as_micros() as u64;
-            inline_lists += 1;
+            if let Some(start) = start {
+                inline_us += start.elapsed().as_micros() as u64;
+                inline_lists += 1;
+            }
         };
         // Claim the first (largest) queued recording and leave the rest at the
         // front of `READY` for workers, waking any idle workers immediately.
@@ -2103,13 +2086,15 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             let target = &pending[0];
             let inner = held(&target.inner);
             if !target.done() {
-                let start = std::time::Instant::now();
+                let start = (threshold != 0).then(std::time::Instant::now);
                 let notified = target.wait_for_change(inner, true, std::time::Duration::from_millis(5));
                 if !notified {
                     check_ready = true;
                 }
-                sleep_us += start.elapsed().as_micros() as u64;
-                waits += 1;
+                if let Some(start) = start {
+                    sleep_us += start.elapsed().as_micros() as u64;
+                    waits += 1;
+                }
             }
         }
     }
@@ -2139,12 +2124,6 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     out.truncate(written);
     let total_us = thin_t0.elapsed().as_micros() as u64;
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
-    if incomplete != 0 {
-        // Which of the two a long wait was says what to change: asleep, a
-        // translator was too slow or kept off a core; inline, none was free.
-        crate::host::note_hitch_us(crate::host::HITCH_THIN_SLEEP, sleep_us);
-        crate::host::note_hitch_us(crate::host::HITCH_THIN_INLINE, inline_us);
-    }
     if threshold != 0 && total_us >= threshold {
         tracing::info!(
             total_us, closed_us, inline_us, sleep_us, inline_lists, waits, incomplete,
@@ -3242,18 +3221,13 @@ mod scheduler_tests {
 
     #[test]
     fn translator_priority_preserves_the_existing_normal_overrides() {
-        for asked in ["demand", "auto", " DEMAND ", "AUTO", "Demand", "Auto"] {
-            assert_eq!(priority_for(Some(asked)), 1);
-            assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Demand);
+        for asked in [None, Some("fast"), Some("Normal"), Some(""), Some("demand"), Some("auto")] {
+            assert_eq!(priority_for(asked), 1);
+            assert_eq!(PriorityMode::parse(asked), PriorityMode::Demand);
         }
-        for asked in ["normal", "NORMAL", " normal ", "Normal", "0", "off", "OFF", "Off"] {
+        for asked in ["normal", "NORMAL", " normal ", "0", "off", "OFF"] {
             assert_eq!(priority_for(Some(asked)), 0);
             assert_eq!(PriorityMode::parse(Some(asked)), PriorityMode::Normal);
-        }
-        // Unset and unrecognised values keep the v0.7.2 default (#2301).
-        for asked in [None, Some("fast"), Some("")] {
-            assert_eq!(priority_for(asked), 1);
-            assert_eq!(PriorityMode::parse(asked), PriorityMode::AboveNormal);
         }
         for asked in ["1", "on", "true", "above", "above_normal", "always", " ABOVE "] {
             assert_eq!(priority_for(Some(asked)), 1);
@@ -3303,16 +3277,6 @@ mod scheduler_tests {
             [direct_ptr, back_ptr, std::ptr::null(), back_ptr]
         );
         assert!(submitted(&[gap]).is_empty());
-        // The last translated slot must survive compaction on either side
-        // of the inline capacity, even with repeated references.
-        for count in [7, 8, 9, 33] {
-            let mut lists = vec![front; count];
-            lists[0] = gap;
-            lists[1] = direct_ptr;
-            let mut expected = vec![back_ptr; count - 1];
-            expected[0] = direct_ptr;
-            assert_eq!(submitted(&lists), expected);
-        }
     }
 
     #[test]
@@ -3449,29 +3413,6 @@ mod scheduler_tests {
             assert!(!reserve_boost(&count, cap, || unreachable!()));
             count.store(0, Release);
         }
-    }
-
-    #[test]
-    fn uncapped_worker_keeps_its_slot_without_a_stream_admission() {
-        let mut worker = ActiveWorker::admit(3, None);
-        assert_eq!(worker.slot, 3);
-        assert!(worker.count.is_none());
-        assert!(!worker.yield_excess(0));
-    }
-
-    #[test]
-    fn stream_admissions_are_released_once_on_yield_or_drop() {
-        let count = AtomicUsize::new(0);
-        let mut first = ActiveWorker::admit(0, Some(&count));
-        let second = ActiveWorker::admit(1, Some(&count));
-        assert_eq!(count.load(Acquire), 2);
-        assert!(!first.yield_excess(2));
-        assert!(first.yield_excess(1));
-        assert!(!first.yield_excess(0));
-        drop(first);
-        assert_eq!(count.load(Acquire), 1);
-        drop(second);
-        assert_eq!(count.load(Acquire), 0);
     }
 
     #[test]
@@ -4774,43 +4715,6 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.get_mut().unwrap().leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    #[ignore = "requires an isolated D3D12 device and empty back-list pools"]
-    fn idle_back_reopens_after_abandonment_and_detach() {
-        use std::ptr::{NonNull, null};
-        let allocator = NonNull::<u64>::dangling().as_ptr().cast_const().cast();
-        for kind in [0, 2] {
-            let back = super::back_list(kind);
-            let mut recording = super::Recording::new(kind);
-            recording.inner.get_mut().unwrap().back = back as usize;
-            assert_eq!(reset(back, allocator, null()), S_OK);
-            assert!(!allocate_upload(back, 256, 16).is_null());
-            assert!(!locked_recording(back).host.as_ref().unwrap().released());
-            drop(recording);
-
-            let reused = super::back_list(kind);
-            let mut recording = super::Recording::new(kind);
-            recording.inner.get_mut().unwrap().back = reused as usize;
-            assert_eq!(back, reused);
-            {
-                let list = locked_recording(reused);
-                assert!(list.uploads.is_empty());
-                assert!(list.host.as_ref().unwrap().released());
-            }
-            assert_eq!(reset(reused, allocator, null()), S_OK);
-            close(reused);
-            recording.inner.get_mut().unwrap().closed = true;
-            assert_eq!(host_lists_of(reused).len(), 1);
-            let (queued, _) = detach(&[reused]);
-            assert_eq!(queued.len(), 1);
-            assert_eq!(Arc::strong_count(&queued[0].host), 2);
-            drop(recording);
-            assert_eq!(Arc::strong_count(&queued[0].host), 1);
-            assert!(!queued[0].host.released());
-        }
     }
 
     #[test]

@@ -56,7 +56,6 @@ unsafe extern "C" {
         saved: *mut u64,
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
-    fn larp_d3d12ma_release_aged(heaps: *mut c_void, min_ms: u64) -> i32;
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
     // LarpCity PR #5691: heap compaction.
     fn larp_d3d12ma_where(heaps: *mut c_void, texture: *mut c_void, heap: *mut u64, taken: *mut u64, size: *mut u64);
@@ -97,11 +96,9 @@ fn allocator_flags() -> u32 {
 // Larger blocks amortize driver heap creation, but each size pool can
 // retain an empty block and compaction normally waits for three top blocks of slack.
 // The choice lasts for the run. Allow for a 10-12 GiB launch budget falling
-// below 10 GiB while streaming (#871), even with ample room at startup. The
-// compact block is 8 MiB (skuza-oss/vodka #547): on a tight card the
-// retained empty block of every size pool is stranded VRAM.
+// below 10 GiB while streaming (#871), even with ample room at startup.
 const BLOCK: u64 = 64 << 20;
-const BLOCK_COMPACT: u64 = 8 << 20;
+const BLOCK_COMPACT: u64 = 32 << 20;
 const BLOCK_STREAMING: u64 = 128 << 20;
 
 fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::Figures>) -> u64 {
@@ -111,7 +108,7 @@ fn select_block_size(override_mb: Option<&str>, figures: Option<crate::cardmem::
     {
         return mb << 20;
     }
-    match crate::cardmem::usable_figures(figures) {
+    match figures {
         Some(f) if f.budget < 10 << 30 || f.target().saturating_sub(f.used) < 4 << 30 => {
             BLOCK_COMPACT
         }
@@ -246,14 +243,6 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
     // SAFETY: the allocator is live for the run; the out pointers are ours.
     unsafe { larp_d3d12ma_bytes(allocator.raw, &mut heaps, &mut taken) };
     Some([heaps, taken])
-}
-
-/// Gives back one of the pools' heaps that has stood empty for `min_ms`;
-/// whether one went. (Adapted from Marukooh's VODKA #3277.)
-pub(crate) fn release_one_aged_empty(min_ms: u64) -> bool {
-    let Some(Some(allocator)) = ALLOCATOR.get() else { return false };
-    // SAFETY: the allocator is live for the run.
-    unsafe { larp_d3d12ma_release_aged(allocator.raw, min_ms) != 0 }
 }
 
 /// The heap `texture` was placed in, as a number (never 0); `None` for a
@@ -540,7 +529,6 @@ mod tests {
         const GIB: u64 = 1 << 30;
         let card = |budget, used| Some(crate::cardmem::Figures { budget, used, system: 16 * GIB });
         assert_eq!(select_block_size(None, None), BLOCK);
-        assert_eq!(select_block_size(None, card(0, GIB)), BLOCK);
         assert_eq!(select_block_size(None, card(7 * GIB, GIB)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB - 1, 0)), BLOCK_COMPACT);
         assert_eq!(select_block_size(None, card(10 * GIB, 0)), BLOCK);
