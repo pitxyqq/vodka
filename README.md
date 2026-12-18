@@ -1,6 +1,6 @@
 # vodka-slim
 
-> **vodka-slim is paused while it is being reworked.** Its downloads and updates are hidden for now, so the install links below do not work. Please use [main VODKA](https://github.com/skuza-oss/vodka/releases/latest) in the meantime: v0.7.7 has its own improvements for 8 GB cards.
+> **vodka-slim is being reworked.** Earlier versions are hidden. Its first new version, [v0.7.7-slim.2](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.2), is a test build: main VODKA v0.7.7 with two small fixes. Download it from that page, because the install links below only work for a full release.
 
 **[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few tested fixes for long sessions.**
 
