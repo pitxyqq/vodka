@@ -1,6 +1,6 @@
 # vodka-slim
 
-> **vodka-slim is being reworked.** Earlier versions are hidden. The latest new version, [v0.7.7-slim.5](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.5), is a test build: main VODKA v0.7.7 with fixes that use less VRAM. Download it from that page, because the install links below only work for a full release.
+> **Current version: [v0.7.7-slim.5](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.5).** It is main VODKA v0.7.7 with fixes that use less VRAM. It has been played on one PC so far, where it crashed once for a reason that is not known yet ([details](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.5)). Versions before v0.7.7-slim.2 are hidden.
 
 **[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few tested fixes for long sessions.**
 
