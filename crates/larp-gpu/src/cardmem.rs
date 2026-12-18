@@ -354,7 +354,12 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 450;
-const BOUNCE_FRAMES: u32 = 300;
+/// How soon a raise after a lowering counts as undoing it, and how long a
+/// lowering must last to count as held. On an RTX 5060 8 GB near its target
+/// the title's refill after a lowering took 10-60 s to push the card back
+/// over: with 300 frames (10 s) only a third of 93 such raises in a 3 h 46 min
+/// session counted, and the level changed 387 times (30-60 on v0.7.7).
+const BOUNCE_FRAMES: u32 = 1200;
 const MOST_BOUNCES: u32 = 3;
 
 impl Default for Pressure {
@@ -414,10 +419,9 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.refused_level = self.refused_level.min(self.level);
+            // (Reaching level 0 no longer halves it as well: that undid the
+            // bounce of every refill that pushed the card over again.)
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
             return Some(self.level);
         }
         None
@@ -1296,8 +1300,11 @@ mod tests {
         assert_eq!(p.bounces, 1);
         assert!(run(&mut p, CALM, LOWER_FRAMES * 2 - 1).is_empty());
         assert_eq!(run(&mut p, CALM, 1), [1]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [0]);
         // A lowering that holds halves the calm asked for again.
-        assert_eq!(run(&mut p, CALM, BOUNCE_FRAMES + 1), Vec::<u32>::new());
+        assert!(run(&mut p, CALM, BOUNCE_FRAMES).is_empty());
+        assert_eq!(p.bounces, 1);
+        run(&mut p, CALM, 1);
         assert_eq!(p.bounces, 0);
         // Bounces are bounded.
         for _ in 0..10 {
@@ -1328,9 +1335,39 @@ mod tests {
         assert_eq!((p.level, p.bounces), (MOST_PRESSURE, MOST_BOUNCES));
         // Once the card has room the first lowering still waits out the
         // longest calm, but each that holds halves the next: level 0 within
-        // four minutes at 30 frames a second (eight before).
-        assert_eq!(run(&mut p, room, 30 * 240), [3, 2, 1, 0]);
+        // four and a half minutes at 30 frames a second (eight before).
+        assert_eq!(run(&mut p, room, 30 * 270), [3, 2, 1, 0]);
+        run(&mut p, room, BOUNCE_FRAMES + 1);
         assert_eq!(p.bounces, 0);
+    }
+
+    /// The same card in the next session: the level went down to 0 and the
+    /// title's refill pushed the card past its target again 10-30 s later,
+    /// one change every 70 s. A raise that soon is a bounce too, so the
+    /// calm asked for grows instead of the level swinging at every refill.
+    #[test]
+    fn a_refill_that_undoes_a_lowering_within_half_a_minute_is_a_bounce() {
+        let mut p = Pressure::default();
+        run(&mut p, OVER_TARGET, RAISE_FRAMES * CARD_OVER_MOST);
+        assert_eq!(p.level, CARD_OVER_MOST);
+        let (mut changes, mut frames) = (0, 0);
+        // Half an hour at 30 frames a second.
+        while frames < 30 * 60 * 30 {
+            // Calm until a lowering, 20 s of refill, then past the target
+            // until the card's floor is back.
+            while p.step(CALM).is_none() {
+                frames += 1;
+            }
+            changes += 1 + run(&mut p, CALM, 600).len();
+            frames += 600;
+            while p.level < CARD_OVER_MOST {
+                changes += usize::from(p.step(OVER_TARGET).is_some());
+                frames += 1;
+            }
+        }
+        assert_eq!(p.bounces, MOST_BOUNCES);
+        // 300 frames and a halving at each level 0 made 144 changes.
+        assert!(changes <= 40, "{changes}");
     }
 
     #[test]
