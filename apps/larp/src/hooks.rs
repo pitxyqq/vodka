@@ -3466,16 +3466,20 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
-static ORIG_TIMECYCLE_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_TIMECYCLE_LAYERS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_TIMECYCLE_GRADE: AtomicUsize = AtomicUsize::new(0);
 static SUNLIGHT: std::sync::OnceLock<(usize, larp_game::hooks::Sunlight)> = std::sync::OnceLock::new();
 
-extern "system" fn timecycle_update() {
+extern "system" fn timecycle_layers(pass: u32) {
     // SAFETY: the function as it was.
-    let original: extern "system" fn() = unsafe { std::mem::transmute(ORIG_TIMECYCLE_UPDATE.load(Ordering::Acquire)) };
-    original();
+    let original: extern "system" fn(u32) =
+        unsafe { std::mem::transmute(ORIG_TIMECYCLE_LAYERS.load(Ordering::Acquire)) };
+    original(pass);
+    if pass != 1 {
+        return; // the update's second and last call of it is still to come
+    }
     if let Some((base, at)) = SUNLIGHT.get() {
-        // SAFETY: the table is for this exact image at `base`, and its update has just run.
+        // SAFETY: the table is for this exact image at `base`, and its variables are done for this frame.
         unsafe { larp_hle::sunlight::after_update(*base, at) };
     }
 }
@@ -3490,8 +3494,8 @@ extern "system" fn timecycle_grade() {
     original();
 }
 
-/// Detours the title's timecycle update, and the part of it that copies the
-/// colour temperature, in the image at `base` for the `whiter_sunlight`
+/// Detours the last step of the title's timecycle update, and the part of it
+/// that copies the colour temperature, in the image at `base` for the `whiter_sunlight`
 /// option (`larp_hle::sunlight`).
 pub fn sunlight(blake3_hex: &str, base: usize) {
     let Some(at) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.sunlight) else {
@@ -3500,7 +3504,7 @@ pub fn sunlight(blake3_hex: &str, base: usize) {
     };
     let _ = SUNLIGHT.set((base, at));
     let specs = [
-        ("timecycle update", at.update, timecycle_update as *const () as usize, &ORIG_TIMECYCLE_UPDATE),
+        ("timecycle layers", at.layers, timecycle_layers as *const () as usize, &ORIG_TIMECYCLE_LAYERS),
         ("timecycle grade", at.grade, timecycle_grade as *const () as usize, &ORIG_TIMECYCLE_GRADE),
     ];
     let mut all = true;

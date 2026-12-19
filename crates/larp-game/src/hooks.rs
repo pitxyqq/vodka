@@ -2208,10 +2208,10 @@ const HOOKS: &[Hooks] = &[Hooks {
         },
     }),
     sunlight: Some(Sunlight {
-        // push r15; push r14; push r12.
-        update: Function {
-            rva: 0x52A_9590,
-            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
+        // push rbp; push r15; push r14; push r13.
+        layers: Function {
+            rva: 0x52A_99C0,
+            entry: &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55],
             rip_relative: &[],
         },
         // sub rsp, 78h; vmovaps [rsp+60h], xmm9.
@@ -2358,9 +2358,11 @@ impl AimVignette {
 /// The sun's colour and the picture's colour temperature, timecycle variables of the game (`larp_hle::sunlight`).
 #[derive(Debug, Clone, Copy)]
 pub struct Sunlight {
-    /// The frame's timecycle update, with the modifiers: no arguments, nothing returned.
-    pub update: Function,
-    /// What copies the colour temperature for the picture, inside `update`: no arguments, nothing returned.
+    /// What puts the modifiers on the variables, the last step of the frame's timecycle update: called with 0,
+    /// then with 1, nothing returned. VISE finds the update itself (title+0x52A9590) by its first bytes, which
+    /// a detour there would change.
+    pub layers: Function,
+    /// What copies the colour temperature for the picture, inside the second call of `layers`: no arguments, nothing returned.
     pub grade: Function,
     /// The frame's array of variables, a float each.
     pub frame: usize,
