@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::Sunlight;
 
-/// 0 to 2, as bits: how much whiter. Above 1 the light goes past white, towards blue.
+/// 0 to 1, as bits: how much whiter.
 static STRENGTH: AtomicU32 = AtomicU32::new(0);
 static HOOKED: AtomicBool = AtomicBool::new(false);
 /// The name table held something else than the variables looked for.
@@ -33,12 +33,10 @@ const MOST_NAMES: u16 = 8192;
 const LOG_EVERY: u32 = 1800;
 /// A high sun against the picture's white: barely warm.
 const HIGH_SUN: [f32; 3] = [1.0, 0.96, 0.90];
-/// What twice the correction aims at: a cold, bluish white.
-const COLD_SUN: [f32; 3] = [0.88, 0.96, 1.0];
 
 /// How much whiter, in percent; `None` keeps the game's light.
 pub fn set(percent: Option<f64>) {
-    let strength = (percent.unwrap_or(0.0) / 100.0).clamp(0.0, 2.0) as f32;
+    let strength = (percent.unwrap_or(0.0) / 100.0).clamp(0.0, 1.0) as f32;
     STRENGTH.store(strength.to_bits(), Ordering::Relaxed);
 }
 
@@ -63,20 +61,18 @@ fn luma([r, g, b]: [f32; 3]) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-/// `colour` taken towards [`HIGH_SUN`], and above 1 on towards [`COLD_SUN`], at its own brightness. Light that is
+/// `colour` taken towards [`HIGH_SUN`] at its own brightness. Light that is
 /// no warmer than that (the moon, overcast) stays, and the deep orange of a
 /// low sun keeps most of its colour.
 fn whiter(colour: [f32; 3], strength: f32) -> [f32; 3] {
     let [r, _, b] = colour;
     let bright = luma(colour);
-    let past = (strength - 1.0).max(0.0);
-    let aim: [f32; 3] = std::array::from_fn(|i| HIGH_SUN[i] + (COLD_SUN[i] - HIGH_SUN[i]) * past);
-    if !colour.iter().all(|c| c.is_finite() && *c >= 0.0) || bright <= 0.0 || b * aim[0] >= r * aim[2] {
+    if !colour.iter().all(|c| c.is_finite() && *c >= 0.0) || bright <= 0.0 || b >= r * HIGH_SUN[2] {
         return colour;
     }
-    let amount = strength.min(1.0) * ((b / r - 0.05) / 0.25).clamp(0.3, 1.0);
-    let scale = bright / luma(aim);
-    std::array::from_fn(|i| colour[i] + (aim[i] * scale - colour[i]) * amount)
+    let amount = strength * ((b / r - 0.05) / 0.25).clamp(0.3, 1.0);
+    let scale = bright / luma(HIGH_SUN);
+    std::array::from_fn(|i| colour[i] + (HIGH_SUN[i] * scale - colour[i]) * amount)
 }
 
 /// The places in the frame's array of the variables with these name hashes,
@@ -150,9 +146,9 @@ pub unsafe fn before_grade(base: usize, at: &Sunlight) {
     // SAFETY: by contract.
     let Some(cells) = (unsafe { variables(base, at) }) else { return };
     let was = [read(cells[6]), read(cells[7])];
-    // The temperature goes below 0, colder than neutral; the tint stops there.
-    write(cells[6], was[0] * (1.0 - strength));
-    write(cells[7], was[1] * (1.0 - strength).max(0.0));
+    for (cell, was) in cells[6..].iter().zip(was) {
+        write(cell, was * (1.0 - strength));
+    }
     if FRAMES.load(Ordering::Relaxed).is_multiple_of(LOG_EVERY) {
         tracing::info!(strength, temperature = was[0], tint = was[1], "sunlight: the game's colour temperature");
     }
@@ -216,19 +212,6 @@ mod tests {
     }
 
     #[test]
-    fn past_white_the_sun_turns_cold_at_its_own_brightness() {
-        let mut blue = whiter(NOON, 1.0)[2];
-        for strength in [1.25, 1.5, 2.0] {
-            let now = whiter(NOON, strength);
-            assert!((luma(now) - luma(NOON)).abs() < 1e-4 && now[2] > blue);
-            blue = now[2];
-        }
-        assert!(whiter([1.0; 3], 2.0)[0] < 1.0);
-        let moon = [0.5, 0.6, 0.9];
-        assert_eq!(whiter(moon, 2.0), moon);
-    }
-
-    #[test]
     fn variables_are_found_by_name_and_only_inside_the_table() {
         let mut names: Vec<[u32; 2]> = (0..8).map(|i| [10 + i, 7 - i]).collect();
         let wanted = std::array::from_fn(|i| 10 + i as u32);
@@ -275,7 +258,6 @@ mod tests {
         assert_eq!(full[..3], whiter(NOON, 1.0));
         assert_eq!(full[3..6], start[3..6]);
         assert_eq!(full[6..], [0.0, 0.0]);
-        assert_eq!(run(Some(200.0))[6..], [-0.62, 0.0]);
         set(None);
     }
 }

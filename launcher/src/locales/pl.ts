@@ -488,6 +488,8 @@ export default {
   "Close window": "Zamknij okno",
   "Color Presets": "Gotowe palety kolorów",
   "Color Theme": "Motyw kolorystyczny",
+  "Whiter sunlight": "Bielsze światło słoneczne",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Usuwa żółty odcień ze światła słonecznego w grze. 0% pozostawia je bez zmian, a 100% daje najbielsze. Tylko dla wersji gry 1.0.2.1.",
   "Combat & Actions": "Walka i akcje",
   "Coming from LarpCity?": "Przechodzisz z LarpCity?",
   "Compiled shaders and pipeline cache": "Skompilowane shadery i pamięć podręczna potoków",

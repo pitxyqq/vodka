@@ -513,6 +513,8 @@ export default {
   "Close window": "關閉視窗",
   "Color Presets": "配色預設",
   "Color Theme": "色彩主題",
+  "Whiter sunlight": "更白的陽光",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "去除遊戲陽光中的黃色。0% 保持不變，100% 最白。僅適用於遊戲版本 1.0.2.1。",
   "Combat & Actions": "戰鬥與動作",
   "Coming from LarpCity?": "從 LarpCity 遷移？",
   "Command recording threads (valid range: 5–8; runtime clamps outside this range).": "命令錄製執行緒數（有效範圍 5–8，超出範圍時執行時會自動限制）。",

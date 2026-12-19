@@ -535,19 +535,28 @@ mod tests {
     }
 
     #[test]
-    fn screen_effect_toggles_round_trip_through_settings_ini() {
+    fn screen_effects_round_trip_through_settings_ini() {
         let temp = tempfile::tempdir().unwrap();
         let edits = Values::from([
             ("depth_of_field".into(), "off".into()),
+            ("whiter_sunlight".into(), "75%".into()),
             ("vignette".into(), "off".into()),
             ("aim_vignette".into(), "off".into()),
             ("dark_edges".into(), "off".into()),
             ("heat_haze".into(), "off".into()),
         ]);
         let loaded = save(temp.path(), &edits).unwrap();
-        for key in ["depth_of_field", "vignette", "aim_vignette", "dark_edges", "heat_haze"] {
-            assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
-        }
-        assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+        assert_eq!(loaded, edits);
+        let sunlight = definitions()
+            .into_iter()
+            .find(|d| d.key == "whiter_sunlight")
+            .unwrap();
+        assert_eq!(sunlight.default_detail, Some("0%"));
+        assert!(
+            rewrite("", &Values::from([("whiter_sunlight".into(), "80%".into())])).is_err()
+        );
+        assert!(
+            rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err()
+        );
     }
 }

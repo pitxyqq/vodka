@@ -448,9 +448,6 @@ const WHITER_SUNLIGHT: &[Choice] = &[
     c("50%", 50.0),
     c("75%", 75.0),
     c("100%", 100.0),
-    c("125%", 125.0),
-    c("150%", 150.0),
-    c("200%", 200.0),
 ];
 
 const fn field(at: usize, kind: Kind) -> Target {
@@ -789,7 +786,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "whiter_sunlight",
         page: Page::Picture,
         label: "Whiter sunlight",
-        about: "Game build 1.0.2.1 only. Turns the game's yellow sun and warm picture towards white. 0% leaves them as they are. Above 100% goes past white, towards blue.",
+        about: "Game build 1.0.2.1 only. Turns the game's yellow sun and warm picture towards white. 0% leaves them as they are.",
         target: Target::WhiterSunlight,
         choices: WHITER_SUNLIGHT,
         when: When::Now,

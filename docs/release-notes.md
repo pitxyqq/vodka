@@ -9,13 +9,14 @@ Upstream VODKA v0.7.7 with fixes for 8 GB and smaller cards: less VRAM held idle
 
 On first start, choose your game folder and install the recommended files under **Runtimes**. You need your own copy of the game: no game files are included. If upstream VODKA is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Runtimes are installed separately.
 
-## What's new in slim.6
+## What's new in slim.7
 
-- **Whiter sunlight:** a new **Colour filter** takes the yellow cast off sunlit roads and walls. It is **off by default**: turn it on in the game under **F10 → HDR & FX**, or in the launcher, at 25%, 50%, 75% or 100%. It changes at once and needs no new shaders. Menus and the HUD keep their colours.
-- **Where it comes from:** upstream's open [#3069](https://github.com/skuza-oss/vodka/pull/3069) by somacoder, inspired by [No Filter](https://github.com/keiranross/nofilter). The original was hard to see even at 100%, so this version removes more yellow: 50% is about as strong as the original's 100%. Skin is corrected less, so it doesn't turn pink.
-- **Tested:** about 75 minutes at 100% on one PC, without a crash. Not tested with HDR.
+- **Whiter sunlight, done in the game's own light:** it takes the yellow out of sunlit roads, walls, water and sky. It is **off by default**: turn it on in the game under **F10 → HDR & FX → Whiter sunlight**, or in the launcher, at 25%, 50%, 75% or 100%. It fades in within a few seconds and needs no new shaders.
+- **It replaces slim.6's Colour filter**, which recoloured the finished picture. If you used that, set the new option once: the old value is not carried over.
+- **Where it comes from:** [VISE](https://github.com/letilav0/VISE) by letilav0 and [No Filter](https://github.com/keiranross/nofilter) by keiranross showed where the game keeps these values. It is also open for main VODKA as [#4304](https://github.com/skuza-oss/vodka/pull/4304).
+- **Tested:** short sessions around midday on one PC. Not tested at sunrise, sunset or night, with HDR, or together with the VISE mod. It works with game build 1.0.2.1 only.
 
-With the filter at 0%, the game is the same as slim.5.
+Apart from that, the game is the same as slim.5 and slim.6.
 
 ## From slim.5
 

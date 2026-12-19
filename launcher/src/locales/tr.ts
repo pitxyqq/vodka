@@ -488,6 +488,8 @@ export default {
   "Close window": "Pencereyi kapat",
   "Color Presets": "Hazır renkler",
   "Color Theme": "Renk teması",
+  "Whiter sunlight": "Daha beyaz güneş ışığı",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Oyundaki güneş ışığının sarılığını giderir. %0 değiştirmez, %100 en beyaz halidir. Yalnızca oyunun 1.0.2.1 sürümü için.",
   "Combat & Actions": "Çatışma ve eylemler",
   "Coming from LarpCity?": "LarpCity'den mi geçiyorsunuz?",
   "Compiled shaders and pipeline cache": "Derlenmiş shader'lar ve işlem hattı önbelleği",

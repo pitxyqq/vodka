@@ -512,6 +512,8 @@ export default {
   "Close window": "Закрыть окно",
   "Color Presets": "Готовые палитры",
   "Color Theme": "Цветовая тема",
+  "Whiter sunlight": "Более белый солнечный свет",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Убирает желтизну солнечного света в игре. При 0% он не меняется, при 100% становится самым белым. Только для версии игры 1.0.2.1.",
   "Combat & Actions": "Бой и действия",
   "Coming from LarpCity?": "Переходите с LarpCity?",
   "Command recording threads (valid range: 5–8; runtime clamps outside this range).": "Потоки записи команд. Допустимо от 5 до 8. Значения за пределами диапазона округляются до ближайшей границы.",

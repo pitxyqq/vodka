@@ -508,6 +508,8 @@ export default {
   "Close window": "Fermer la fenêtre",
   "Color Presets": "Palettes prédéfinies",
   "Color Theme": "Thème de couleur",
+  "Whiter sunlight": "Lumière du soleil plus blanche",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Retire le jaune de la lumière du soleil du jeu. À 0 %, elle reste inchangée ; à 100 %, elle est la plus blanche. Version 1.0.2.1 du jeu uniquement.",
   "Combat & Actions": "Combat et actions",
   "Coming from LarpCity?": "Vous venez de LarpCity ?",
   "Command recording threads (valid range: 5–8; runtime clamps outside this range).": "Nombre de threads d’enregistrement des commandes (plage valide : 5 à 8 ; toute valeur en dehors de cette plage est automatiquement ajustée).",

@@ -504,6 +504,8 @@ export default {
   "Close window": "关闭窗口",
   "Color Presets": "配色预设",
   "Color Theme": "配色主题",
+  "Whiter sunlight": "更白的阳光",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "去除游戏阳光中的黄色。0% 保持不变，100% 最白。仅适用于游戏版本 1.0.2.1。",
   "Combat & Actions": "战斗与动作",
   "Coming from LarpCity?": "从 LarpCity 迁移？",
   "Command recording threads. Recommended: 5–8 workers.": "用于记录渲染命令的工作线程数。建议设为 5–8。",

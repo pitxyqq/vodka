@@ -1,6 +1,6 @@
 # vodka-slim
 
-> **Current version: [v0.7.7-slim.6](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.6).** It is main VODKA v0.7.7 with fixes that use less VRAM. It has been played on one PC so far.
+> **Current version: [v0.7.7-slim.7](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.7).** It is main VODKA v0.7.7 with fixes that use less VRAM. It has been played on one PC so far.
 
 **[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few tested fixes for long sessions.**
 
@@ -62,7 +62,17 @@ Everything else is upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releas
 2. **Fewer dropped draws from running out of descriptor slots.** v0.7.7 could take new slots in busy scenes until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). Two of upstream's open fixes are included early: [#3999](https://github.com/skuza-oss/vodka/pull/3999) by HombaGay420 and [#4007](https://github.com/skuza-oss/vodka/pull/4007) by Htaie. A very busy scene can still run out for a moment.
 3. **Less VRAM held for nothing.** Copies of game buffers are packed on 4 KB instead of 64 KB where the driver allows it, from upstream's open [#3758](https://github.com/skuza-oss/vodka/pull/3758) by SlickAmogus (728 → 396 MB on their 8 GB card). Cards under 10 GB keep half as much empty space in the texture heaps (about 220 MB less on an 8 GB card). On cards with a budget under 6 GB, the game is asked to stream a quarter of the card's memory instead of a third.
 4. **The launcher** updates from this repository, and can switch to main VODKA and back. A switch beside **Play** starts the game as `vodka.exe` or as `larp.exe`, which clip recorders such as Medal recognize.
-5. **Whiter sunlight, if you want it.** **F10 → HDR & FX → Colour filter** takes the yellow cast off sunlit roads and walls. It is off (0%) by default. It comes from upstream's open [#3069](https://github.com/skuza-oss/vodka/pull/3069) by somacoder, made stronger here.
+5. **Whiter sunlight, if you want it.** **F10 → HDR & FX → Whiter sunlight** takes the yellow out of the game's light, in the game itself instead of with a filter on top. It is off (0%) by default.
+
+<details>
+<summary>Added in v0.7.7-slim.7</summary>
+
+- **Whiter sunlight** replaces slim.6's Colour filter. The filter recoloured the finished picture; this changes the game's own colour temperature and sun colour, so greys, water and sky lose the yellow and there is no extra pass over the picture. Set it under **F10 → HDR & FX** or in the launcher: 0% (default, unchanged), 25%, 50%, 75% or 100%. It fades in within a few seconds.
+- It works with game build 1.0.2.1 only. If you used the Colour filter, set the new option once: the old value is not carried over.
+- Sent to main VODKA as [#4304](https://github.com/skuza-oss/vodka/pull/4304). The places in the game come from [VISE](https://github.com/letilav0/VISE) and [No Filter](https://github.com/keiranross/nofilter).
+- Tried for short sessions around midday on one PC. Not tested at sunrise, sunset or night, with HDR, or together with VISE.
+
+</details>
 
 <details>
 <summary>Added in v0.7.7-slim.6</summary>
@@ -398,6 +408,7 @@ In **Settings → Graphics → Post-Processing & Screen Effects** (also in `sett
 
 - **Motion Blur** (`motion_blur`) — camera and object motion blur.
 - **Depth of Field** (`depth_of_field` / `LARP_DEPTH_OF_FIELD=0`) — *experimental*; disables depth-of-field blur so everything stays in focus.
+- **Whiter sunlight** (`whiter_sunlight` in `[picture]`) — *experimental, build 1.0.2.1*; takes the yellow out of the game's own light: the colour temperature it warms the picture with, and the colour of its sun. **F10 → HDR & FX** and the launcher offer 0% (default, unchanged), 25%, 50%, 75% and 100%. `LARP_WHITER_SUNLIGHT=0..100` overrides the saved choice. Changes take effect live, without rebuilding game shaders.
 - **Vignette** (`vignette` / `LARP_VIGNETTE=0`) — *experimental*; disables final-pass corner darkening (re-translates only the ~13 composite shaders on next launch).
 - **Aim & Speed Vignette** (`aim_vignette` / `LARP_AIM_VIGNETTE=0`) — *experimental, build 1.0.2.1*; disables the extra dark vignette and exposure shift while aiming or driving fast.
 - **Dark Screen Edges** (`dark_edges` / `LARP_DARK_EDGES=0`) — *experimental, partial*; disables the dark top/bottom/side screen gradients in both the composite and local-exposure grid.
@@ -535,6 +546,7 @@ VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its ups
 - **larp (CNF build)** and its contributors provided the direct source base for this fork. [CNF-larp-GTA-6](https://github.com/roystonfernz21/CNF-larp-GTA-6).
 - **Community Enhanced larp** (`gamingwithhomie/larp`) and its contributors provided several ported correctness, stability, performance, and screen-effect toggles (save recovery, indirect-record validation, BC7 dictionary decoding, GPU buffer sync/readback, `Wait32BitValueX` mask, Chapter 1 hang fix, upload deduplication, VRAM/RT/query optimizations, and PR #591 screen-effect wiring). [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp).
 - **VI-Ultrawide**, by outcome, provides ultrawide and any-resolution support with a scaled HUD (v0.1.9, built in as `crates/larp-ultrawide`). [outcome/VI-Ultrawide](https://github.com/outcome/VI-Ultrawide).
+- **[VISE](https://github.com/letilav0/VISE)** by letilav0 (MIT) and **[No Filter](https://github.com/keiranross/nofilter)** by keiranross (GPL-3.0) showed where the game keeps its light colours and colour temperature, which Whiter sunlight changes. Neither mod is needed for it.
 - **Universal MFG-Unlocker** (`dashdogy/MFG-Unlocker`), downloaded on demand with pinned SHA-256 verification by the launcher and `scripts/get-runtimes.ps1`, unlocks native Streamline DLSS Frame Generation on RTX 20/30/40 GPUs. [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
 - **OceanDrive**, by SpaYco and contributors (GPL-3.0), provided async depth-tested geometry / depth-only / shadow / quad-mask PSO compilation, slow PSO stall diagnostics, Series S native TAAU upscaler fallback, and automatic NVIDIA shader-heap profile setup. [OceanDrive](https://oceanport.site/SpaYco/OceanDrive).
 - **Upstream `larpcity/larp`** contributors (GPL-3.0-or-later) provided dozens of ported CPU/GPU/DXR/shader/correctness improvements integrated across `v0.3.0`–`v0.4.0` (including `#930`, `#1017`, `#1092`, `#1127`, `#1140`, `#1400`, `#1403`, `#1418`, `#1432`, `#1436`, `#1437`, `#1444`, `#1447`, `#1459`, `#1465`, `#1477`, `#1526`, `#1549`, `#1585`, `#1640`, `#1679`, `#1684`, `#1700`, `#1712`, `#1713`, `#1716`, `#1717`, `#1719`, `#1735`, `#1755`, `#1769`, `#1774`, `#1818`, `#1820`, `#1837`, `#1860`, `#1864`, `#1874`, `#1965`, `#2458`, `#3096`, `#3121`, `#3145`, `#3251`, `#3531`). [larpcity/larp](https://github.com/larpcity/larp).

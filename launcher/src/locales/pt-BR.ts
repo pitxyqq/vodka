@@ -488,6 +488,8 @@ export default {
   "Close window": "Fechar janela",
   "Color Presets": "Paletas predefinidas",
   "Color Theme": "Tema de cores",
+  "Whiter sunlight": "Luz solar mais branca",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "Remove o amarelo da luz solar do jogo. 0% mantém como está e 100% é a mais branca. Somente para a versão 1.0.2.1 do jogo.",
   "Combat & Actions": "Combate e ações",
   "Coming from LarpCity?": "Veio do LarpCity?",
   "Compiled shaders and pipeline cache": "Shaders compilados e cache de pipelines",

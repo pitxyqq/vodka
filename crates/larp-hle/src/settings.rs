@@ -303,7 +303,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         | Target::PerfAlerts => None,
         Target::WhiterSunlight => {
             let t = text.trim();
-            t.strip_suffix('%').unwrap_or(t).trim().parse::<f64>().ok().filter(|v| (0.0..=200.0).contains(v))
+            t.strip_suffix('%').unwrap_or(t).trim().parse::<f64>().ok().filter(|v| (0.0..=100.0).contains(v))
         }
         Target::DrawScale => parse_scale_env(&text, 0.20, 1.50),
         Target::CrowdDensity | Target::TrafficDensity => parse_scale_env(&text, 0.0, 1.50),

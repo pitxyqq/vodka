@@ -456,6 +456,8 @@ export default {
   "Close window": "ウィンドウを閉じる",
   "Color Presets": "カラープリセット",
   "Color Theme": "カラーテーマ",
+  "Whiter sunlight": "日光を白くする",
+  "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.": "ゲームの日光から黄色みを取り除きます。0%では変更せず、100%で最も白くなります。ゲームのビルド1.0.2.1のみ対応。",
   "Combat & Actions": "戦闘とアクション",
   "Compiled shaders and pipeline cache": "コンパイル済みシェーダーとパイプラインキャッシュ",
   "Connect by USB for detailed vibration effects.": "細かい振動効果を使うには USB で接続してください。",
