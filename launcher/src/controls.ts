@@ -511,7 +511,7 @@ export const stickFields: string[] = [
 export const postfxFields: string[] = [
   'motion_blur',
   'depth_of_field',
-  'color_filter',
+  'whiter_sunlight',
   'vignette',
   'aim_vignette',
   'dark_edges',
@@ -594,7 +594,7 @@ export const friendlyDescriptions: Record<string, string> = {
   decoration_resolution_shift: '0 keeps tattoos and decals at full resolution. Each step halves the resolution, down to 1/8 at 3. Restart the game to apply.',
   motion_blur: '',
   depth_of_field: 'Blurs objects outside the focus area.',
-  color_filter: 'Reduces the yellow cast in the picture. 0% leaves it unchanged; 100% gives the strongest correction.',
+  whiter_sunlight: "Takes the yellow out of the game's sunlight. 0% leaves it unchanged; 100% is the whitest. Game build 1.0.2.1 only.",
   vignette: 'Darkens the corners of the screen.',
   aim_vignette: 'Darkens corners when aiming or driving fast.',
   dark_edges: 'Turn back on if you see blocky edges.',
@@ -854,7 +854,7 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 
 // Use the backend's discrete choices. Population steps are intentionally uneven.
 export const percentageKeys = new Set([
-  'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'left_stick_sensitivity', 'right_stick_sensitivity', 'color_filter',
+  'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'left_stick_sensitivity', 'right_stick_sensitivity', 'whiter_sunlight',
 ])
 
 export function percentageSlider(choices: string[], value: string, fallback = '100%') {

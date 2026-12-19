@@ -539,7 +539,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let edits = Values::from([
             ("depth_of_field".into(), "off".into()),
-            ("color_filter".into(), "75%".into()),
+            ("whiter_sunlight".into(), "75%".into()),
             ("vignette".into(), "off".into()),
             ("aim_vignette".into(), "off".into()),
             ("dark_edges".into(), "off".into()),
@@ -547,13 +547,13 @@ mod tests {
         ]);
         let loaded = save(temp.path(), &edits).unwrap();
         assert_eq!(loaded, edits);
-        let filter = definitions()
+        let sunlight = definitions()
             .into_iter()
-            .find(|d| d.key == "color_filter")
+            .find(|d| d.key == "whiter_sunlight")
             .unwrap();
-        assert_eq!(filter.default_detail, Some("0%"));
+        assert_eq!(sunlight.default_detail, Some("0%"));
         assert!(
-            rewrite("", &Values::from([("color_filter".into(), "80%".into())])).is_err()
+            rewrite("", &Values::from([("whiter_sunlight".into(), "80%".into())])).is_err()
         );
         assert!(
             rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err()
