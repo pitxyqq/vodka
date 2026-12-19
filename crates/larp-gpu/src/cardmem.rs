@@ -150,9 +150,16 @@ impl Figures {
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
     /// textures of the next frames take with no heap made. A sixteenth of
-    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`]; under
+    /// [`SHARE_UNDER`] a thirty-second, at least [`RESERVE_LEAST_TIGHT`].
+    /// (vodka-slim: an RTX 5060 8 GB held 378 MB free here on average over an
+    /// hour of play, room that is worth more as textures.)
     pub(crate) fn reserve(&self) -> u64 {
-        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        if self.budget < SHARE_UNDER {
+            (self.budget / 32).clamp(RESERVE_LEAST_TIGHT, RESERVE_MOST)
+        } else {
+            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
+        }
     }
 }
 
@@ -164,6 +171,7 @@ impl Figures {
 const MARGIN_LEAST: u64 = 160 << 20;
 /// The bounds of [`Figures::reserve`].
 const RESERVE_LEAST: u64 = 256 << 20;
+const RESERVE_LEAST_TIGHT: u64 = 128 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
 /// How long figures are held when no frame begins (a load).
@@ -323,7 +331,8 @@ pub(crate) fn adaptive_drop(level: u32, band: u32) -> u32 {
 /// [`LOWER_FRAMES`] frames without uncovered refusals above the card's
 /// floor. A pool at least 90% full needs a valid card sample at or below
 /// target to recover. The calm doubles when a lowering is undone soon after
-/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings. A card with room
+/// ([`BOUNCE_FRAMES`]), up to [`MOST_BOUNCES`] doublings, and halves again
+/// each time one holds. A card with room
 /// stays at level 0: nothing changes there.
 /// (LarpCity PR #5691.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,7 +343,8 @@ pub(crate) struct Pressure {
     calm: u32,
     /// Lowerings undone soon after, which lengthen the calm asked for.
     bounces: u32,
-    /// Frames since the last lowering (saturating).
+    /// Frames since the last lowering (saturating); `u32::MAX` once it was
+    /// undone, or before the first.
     since_lower: u32,
 }
 
@@ -356,8 +366,13 @@ pub(crate) const MOST_PRESSURE: u32 = 4;
 const CARD_OVER_MOST: u32 = 2;
 const RAISE_FRAMES: u32 = 8;
 const LOWER_FRAMES: u32 = 150;
-const BOUNCE_FRAMES: u32 = 300;
-const MOST_BOUNCES: u32 = 3;
+/// vodka-slim: how soon a raise after a lowering counts as undoing it, and how
+/// long a lowering must last to count as held. On an RTX 5060 8 GB near its
+/// target the title's refill took 10-60 s to push the card back over: with 300
+/// frames (10 s) only a third of 93 such raises in a 3 h 46 min session
+/// counted, and the level changed 387 times.
+const BOUNCE_FRAMES: u32 = 1950;
+const MOST_BOUNCES: u32 = 4;
 
 impl Default for Pressure {
     fn default() -> Self {
@@ -372,6 +387,10 @@ impl Pressure {
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
         self.since_lower = self.since_lower.saturating_add(1);
+        // For each such time a lowering held, the calm asked for halves again.
+        if self.since_lower != u32::MAX && self.since_lower.is_multiple_of(BOUNCE_FRAMES) {
+            self.bounces = self.bounces.saturating_sub(1);
+        }
         // Use the same floor for raising and recovery. A return to the
         // margin allows levels 4 and 3 to unwind while still holding 2.
         let floor = if s.refused > 0 { MOST_PRESSURE } else { s.card_floor.unwrap_or(0) };
@@ -380,8 +399,9 @@ impl Pressure {
             self.hot += 1;
             if self.hot >= RAISE_FRAMES {
                 self.hot = 0;
-                if self.since_lower <= BOUNCE_FRAMES {
+                if self.since_lower < BOUNCE_FRAMES {
                     self.bounces = (self.bounces + 1).min(MOST_BOUNCES);
+                    self.since_lower = u32::MAX;
                 }
                 self.level += 1;
                 return Some(self.level);
@@ -398,9 +418,6 @@ impl Pressure {
             self.calm = 0;
             self.level -= 1;
             self.since_lower = 0;
-            if self.level == 0 {
-                self.bounces = self.bounces.saturating_sub(1);
-            }
             return Some(self.level);
         }
         None
@@ -1350,6 +1367,63 @@ mod tests {
     }
 
     #[test]
+    fn card_pressure_unwinds_once_the_card_has_room_again() {
+        let over_budget = Sample { refused: 0, pool_milli: 850, card_floor: Some(MOST_PRESSURE) };
+        let over_target = Sample { card_floor: Some(CARD_OVER_MOST), ..over_budget };
+        let room = Sample { card_floor: Some(0), ..over_budget };
+        let mut p = Pressure::default();
+        // Each lowering is undone at once: as many bounces as count.
+        run(&mut p, over_budget, RAISE_FRAMES * MOST_PRESSURE);
+        for _ in 0..MOST_BOUNCES {
+            while p.step(over_target).is_none() {}
+            run(&mut p, over_budget, RAISE_FRAMES);
+        }
+        assert_eq!((p.level, p.bounces), (MOST_PRESSURE, MOST_BOUNCES));
+        // Once the card has room the first lowering still waits out the
+        // longest calm, but each that holds halves the next: level 0 within
+        // four minutes at 30 frames a second.
+        assert_eq!(run(&mut p, room, 30 * 240), [3, 2, 1, 0]);
+        run(&mut p, room, BOUNCE_FRAMES * MOST_BOUNCES);
+        assert_eq!(p.bounces, 0);
+    }
+
+    #[test]
+    fn a_refill_that_undoes_a_lowering_within_half_a_minute_is_a_bounce() {
+        let mut p = Pressure::default();
+        run(&mut p, OVER_TARGET, RAISE_FRAMES * CARD_OVER_MOST);
+        assert_eq!(p.level, CARD_OVER_MOST);
+        let (mut changes, mut frames) = (0, 0);
+        // Half an hour at 30 frames a second.
+        while frames < 30 * 60 * 30 {
+            // Calm until a lowering, 20 s of refill, then past the target
+            // until the card's floor is back.
+            while p.step(CALM).is_none() {
+                frames += 1;
+            }
+            changes += 1 + run(&mut p, CALM, 600).len();
+            frames += 600;
+            while p.level < CARD_OVER_MOST {
+                changes += usize::from(p.step(OVER_TARGET).is_some());
+                frames += 1;
+            }
+        }
+        assert_eq!(p.bounces, MOST_BOUNCES);
+        assert!(changes <= 50, "{changes}");
+    }
+
+    #[test]
+    fn a_card_under_ten_gb_keeps_half_the_free_heap_room() {
+        let f = |budget: u64| Figures { budget, system: budget, used: 0 };
+        // RTX 5060 8 GB: 7127 MB budget, 222 MB held free instead of 445.
+        assert_eq!(f(7127 << 20).reserve(), (7127 << 20) / 32);
+        // A 5 GB budget would go under the floor: the floor holds.
+        assert_eq!(f(4000 << 20).reserve(), RESERVE_LEAST_TIGHT);
+        // From ten GB on, as before.
+        assert_eq!(f(12 << 30).reserve(), (12 << 30) / 16);
+        assert_eq!(f(24 << 30).reserve(), RESERVE_MOST);
+    }
+
+    #[test]
     fn a_lowering_undone_soon_after_asks_for_a_longer_calm() {
         let mut p = Pressure::default();
         run(&mut p, PRESSED, RAISE_FRAMES * 2);
@@ -1360,6 +1434,12 @@ mod tests {
         assert_eq!(p.bounces, 1);
         assert!(run(&mut p, CALM, LOWER_FRAMES * 2 - 1).is_empty());
         assert_eq!(run(&mut p, CALM, 1), [1]);
+        assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [0]);
+        // A lowering that holds halves the calm asked for again.
+        assert!(run(&mut p, CALM, BOUNCE_FRAMES - 1).is_empty());
+        assert_eq!(p.bounces, 1);
+        run(&mut p, CALM, 1);
+        assert_eq!(p.bounces, 0);
         // Bounces are bounded.
         for _ in 0..10 {
             run(&mut p, PRESSED, RAISE_FRAMES);

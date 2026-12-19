@@ -1,12 +1,12 @@
 # vodka-slim
 
-> **Current version: [v0.8.1-slim.1](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.8.1-slim.1).** It is main VODKA v0.8.1 with a few small changes. It passed the automated tests, but has not been played yet.
+> **Current version: [v0.8.1-slim.2](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.8.1-slim.2).** It is main VODKA v0.8.1 with a few small changes. It passed the automated tests, but has not been played yet.
 
 **[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few small additions.**
 
 [Install](#install) · [What's different](#whats-different) · [Report a result or a bug](https://github.com/pitxyqq/vodka-slim/issues/new/choose) · [Upstream VODKA](https://github.com/skuza-oss/vodka)
 
-It is an unofficial fork of VODKA by **skuza**: upstream's release with only a few small changes. VODKA v0.8.0 cut its CPU and VRAM use a lot and now does itself most of what this fork used to add for 8 GB cards, so those changes were dropped. You need your own copy of the game: no game files are included.
+It is an unofficial fork of VODKA by **skuza**: upstream's release with only a few small changes. VODKA v0.8.0 cut its CPU and VRAM use a lot and now does itself much of what this fork used to add for 8 GB cards, so only what still helps is kept. You need your own copy of the game: no game files are included.
 
 **Is it for you?**
 - **Yes:** an NVIDIA RTX card with 8 GB. It is developed on an RTX 5060 8 GB with the Series S profile.
@@ -58,16 +58,18 @@ By hand: run `cargo build --release --locked -p larp` with `RUSTFLAGS=-C target-
 
 Everything else is upstream's [v0.8.1](https://github.com/skuza-oss/vodka/releases/tag/v0.8.1), unchanged.
 
-1. **Fewer dropped draws in busy scenes.** A busy list could take new descriptor slots until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). Here each range keeps one slot per list.
-2. **Cards under 8 GB stream less.** With a VRAM budget under 5.5 GB, the game is asked to stream a quarter of it instead of half, so it drops its least important textures first. Setting **VRAM limit** in the launcher makes a bigger card behave the same way.
-3. **The launcher** updates from this repository, and can switch to main VODKA and back. A switch beside **Play** starts the game as `vodka.exe` or as `larp.exe`, which clip recorders such as Medal recognize.
-4. **Whiter sunlight, if you want it.** **F10 → Graphics → Effects → Whiter sunlight** takes the yellow out of the game's light, in the game itself instead of with a filter on top. It is off (0%) by default.
+1. **Steadier texture detail in long sessions.** When VRAM runs short, VODKA blurs textures and sharpens them again once there is room. On an 8 GB card the game often fills that room within a minute, so detail swings up and down. Here the next try waits longer whenever that happens. In a simulated half hour with refills after 20 seconds, detail changed about 50 times instead of 284.
+2. **More VRAM for textures.** Cards under 10 GB keep half as much empty space in the texture heaps, about 220 MB less on an 8 GB card.
+3. **Fewer dropped draws in busy scenes.** A busy list could take new descriptor slots until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). Here each range keeps one slot per list.
+4. **Cards under 8 GB stream less.** With a VRAM budget under 5.5 GB, the game is asked to stream a quarter of it instead of half, so it drops its least important textures first. Setting **VRAM limit** in the launcher makes a bigger card behave the same way.
+5. **The launcher** updates from this repository, and can switch to main VODKA and back. A switch beside **Play** starts the game as `vodka.exe` or as `larp.exe`, which clip recorders such as Medal recognize.
+6. **Whiter sunlight, if you want it.** **F10 → Graphics → Effects → Whiter sunlight** takes the yellow out of the game's light, in the game itself instead of with a filter on top. It is off (0%) by default.
 
 <details>
-<summary>Changed in v0.8.1-slim.1</summary>
+<summary>Changed in v0.8.1-slim.2</summary>
 
 - Moved from main VODKA v0.7.7 to v0.8.1, with its CPU and VRAM work, native frame generation on RTX 50 cards, and the new launcher, F9 and F10.
-- Dropped, because v0.8.1 has its own version: the faster texture recovery, the 4 KB packing of buffer copies, the smaller reserve in the texture heaps and the early descriptor and texture fixes.
+- Dropped, because v0.8.1 has its own version: the 4 KB packing of buffer copies and the early descriptor and texture fixes.
 
 </details>
 
