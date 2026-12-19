@@ -1,6 +1,6 @@
 # vodka-slim
 
-> **Current version: [v0.7.7-slim.5](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.5).** It is main VODKA v0.7.7 with fixes that use less VRAM. It has been played on one PC so far.
+> **Current version: [v0.7.7-slim.6](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.7.7-slim.6).** It is main VODKA v0.7.7 with fixes that use less VRAM. It has been played on one PC so far.
 
 **[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few tested fixes for long sessions.**
 
@@ -62,6 +62,17 @@ Everything else is upstream's [v0.7.7](https://github.com/skuza-oss/vodka/releas
 2. **Fewer dropped draws from running out of descriptor slots.** v0.7.7 could take new slots in busy scenes until none were left, which drops draws and flashes the screen ([#3971](https://github.com/skuza-oss/vodka/issues/3971)). Two of upstream's open fixes are included early: [#3999](https://github.com/skuza-oss/vodka/pull/3999) by HombaGay420 and [#4007](https://github.com/skuza-oss/vodka/pull/4007) by Htaie. A very busy scene can still run out for a moment.
 3. **Less VRAM held for nothing.** Copies of game buffers are packed on 4 KB instead of 64 KB where the driver allows it, from upstream's open [#3758](https://github.com/skuza-oss/vodka/pull/3758) by SlickAmogus (728 → 396 MB on their 8 GB card). Cards under 10 GB keep half as much empty space in the texture heaps (about 220 MB less on an 8 GB card). On cards with a budget under 6 GB, the game is asked to stream a quarter of the card's memory instead of a third.
 4. **The launcher** updates from this repository, and can switch to main VODKA and back. A switch beside **Play** starts the game as `vodka.exe` or as `larp.exe`, which clip recorders such as Medal recognize.
+5. **Whiter sunlight, if you want it.** **F10 → HDR & FX → Colour filter** takes the yellow cast off sunlit roads and walls. It is off (0%) by default. It comes from upstream's open [#3069](https://github.com/skuza-oss/vodka/pull/3069) by somacoder, made stronger here.
+
+<details>
+<summary>Added in v0.7.7-slim.6</summary>
+
+- **Colour filter:** makes the yellow sunlight whiter. Set it in the game under **F10 → HDR & FX**, or in the launcher: 0% (default, unchanged), 25%, 50%, 75% or 100%. It changes at once and needs no new shaders. Menus and the HUD keep their colours.
+- It is upstream's open [#3069](https://github.com/skuza-oss/vodka/pull/3069) by somacoder, inspired by [No Filter](https://github.com/keiranross/nofilter). The original was hard to see even at 100%, so here it removes more yellow: 50% is about as strong as the original's 100%. Skin is corrected less, so it doesn't turn pink.
+- Played for about 75 minutes at 100% on one PC, without a crash. Not tested with HDR.
+- With the filter at 0%, the game is the same as slim.5.
+
+</details>
 
 <details>
 <summary>Added in v0.7.7-slim.5</summary>
