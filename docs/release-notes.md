@@ -1,6 +1,6 @@
 Upstream VODKA v0.7.7 with fixes for 8 GB and smaller cards: less VRAM held idle, and steadier texture detail. Everything else in the game is upstream's.
 
-> **Played on one PC so far** (RTX 5060 8 GB, Series S profile). In the first two hours of one session, texture detail was at full 61% of the time (45% on slim.3, 10% on main VODKA v0.7.7) and the card held about 6.4 GB on average. In equally busy scenes FPS was about the same as slim.3. The sessions covered different scenes, so treat these as a guide. If it crashes for you, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and use **Try main VODKA** in the launcher.
+> **Played on one PC so far** (RTX 5060 8 GB, Series S profile). In the first two hours of one session, slim.5 kept texture detail at full 61% of the time (45% on slim.3, 10% on main VODKA v0.7.7) and the card held about 6.4 GB on average. In equally busy scenes FPS was about the same as slim.3. The sessions covered different scenes, so treat these as a guide. If it crashes for you, [report it](https://github.com/pitxyqq/vodka-slim/issues/new/choose) and use **Try main VODKA** in the launcher.
 
 ## Download
 
@@ -9,7 +9,15 @@ Upstream VODKA v0.7.7 with fixes for 8 GB and smaller cards: less VRAM held idle
 
 On first start, choose your game folder and install the recommended files under **Runtimes**. You need your own copy of the game: no game files are included. If upstream VODKA is already set up, vodka-slim copies its settings on first start and uses the same saves and shader cache. Runtimes are installed separately.
 
-## What's new in slim.5
+## What's new in slim.6
+
+- **Whiter sunlight:** a new **Colour filter** takes the yellow cast off sunlit roads and walls. It is **off by default**: turn it on in the game under **F10 → HDR & FX**, or in the launcher, at 25%, 50%, 75% or 100%. It changes at once and needs no new shaders. Menus and the HUD keep their colours.
+- **Where it comes from:** upstream's open [#3069](https://github.com/skuza-oss/vodka/pull/3069) by somacoder, inspired by [No Filter](https://github.com/keiranross/nofilter). The original was hard to see even at 100%, so this version removes more yellow: 50% is about as strong as the original's 100%. Skin is corrected less, so it doesn't turn pink.
+- **Tested:** about 75 minutes at 100% on one PC, without a crash. Not tested with HDR.
+
+With the filter at 0%, the game is the same as slim.5.
+
+## From slim.5
 
 - **vodka.exe or larp.exe beside Play:** a switch next to the Play button picks which name the game starts under. `larp.exe` lets clip recorders such as Medal recognize the game. It is the same option as **Run as larp.exe for Clip Recorders** in Settings → Game, and it locks while the game runs.
 - **The choice belongs to this PC:** changing it no longer creates a new settings profile, and switching or sharing profiles leaves it as it is.
