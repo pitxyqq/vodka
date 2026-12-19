@@ -1296,6 +1296,7 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
+    pub colour_tint: Option<ColourTint>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2206,6 +2207,18 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
+    colour_tint: Some(ColourTint {
+        // push r15; push r14; push r12.
+        update: Function {
+            rva: 0x52A_9590,
+            entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
+            rip_relative: &[],
+        },
+        frame: 0xAB4_8D40,
+        names: 0x764_B2C8,
+        name_count: 0x764_B2D0,
+        variables: [0x9130_F059, 0x9C27_E2F7],
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -2330,6 +2343,21 @@ impl AimVignette {
         let [(aim, a), (fast, f)] = self.guards;
         [aim + a.len() - 2, fast + f.len() - 2]
     }
+}
+
+/// The game's colour temperature, two of its timecycle variables (`larp_hle::tint`).
+#[derive(Debug, Clone, Copy)]
+pub struct ColourTint {
+    /// The frame's timecycle update, with the modifiers: no arguments, nothing returned.
+    pub update: Function,
+    /// The frame's array of variables, a float each.
+    pub frame: usize,
+    /// A pointer to the table of variable names: pairs of a name's joaat hash and its place in `frame`.
+    pub names: usize,
+    /// The table's 16-bit count.
+    pub name_count: usize,
+    /// The hashes of `color_temperature_target` and `color_temperature_tint`.
+    pub variables: [u32; 2],
 }
 
 /// Population density getter functions in the title executable (`larp_hle::population`),

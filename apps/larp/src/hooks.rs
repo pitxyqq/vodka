@@ -3466,6 +3466,39 @@ pub fn population(blake3_hex: &str, base: usize) {
     larp_hle::population::set_hook_targets(&HOOK_CROWD_CAP, &HOOK_CROWD, &HOOK_TRAFFIC);
 }
 
+static ORIG_TIMECYCLE_UPDATE: AtomicUsize = AtomicUsize::new(0);
+static COLOUR_TINT: std::sync::OnceLock<(usize, larp_game::hooks::ColourTint)> = std::sync::OnceLock::new();
+
+extern "system" fn timecycle_update() {
+    // SAFETY: the function as it was.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(ORIG_TIMECYCLE_UPDATE.load(Ordering::Acquire)) };
+    original();
+    if let Some((base, at)) = COLOUR_TINT.get() {
+        // SAFETY: the table is for this exact image at `base`, and its update has just run.
+        unsafe { larp_hle::tint::apply(*base, at) };
+    }
+}
+
+/// Detours the title's timecycle update in the image at `base`, so that the
+/// `yellow_tint` option can hold its colour temperature at 0 (`larp_hle::tint`).
+pub fn yellow_tint(blake3_hex: &str, base: usize) {
+    let Some(at) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.colour_tint) else {
+        tracing::warn!("hook: none for this build (yellow tint): the option does nothing");
+        return;
+    };
+    let _ = COLOUR_TINT.set((base, at));
+    let f = at.update;
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
+    // and no title code runs yet.
+    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, timecycle_update as *const () as usize, &ORIG_TIMECYCLE_UPDATE) } {
+        Ok(()) => {
+            tracing::debug!("hook: timecycle update at title+{:#x} (yellow tint)", f.rva);
+            larp_hle::tint::mark_hooked(true);
+        }
+        Err(e) => tracing::warn!("hook: timecycle update at title+{:#x} not placed: {e} (yellow tint)", f.rva),
+    }
+}
+
 #[cfg(test)]
 mod range_allocator_tests {
     use super::*;

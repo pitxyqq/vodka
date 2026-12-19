@@ -89,6 +89,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
+    /// The game's own yellow tint over the picture (`larp_hle::tint`).
+    YellowTint,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
@@ -137,6 +139,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
+            Target::YellowTint => Some("on"),
             Target::PerfAlerts => Some("auto"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -173,6 +176,7 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
+            | Target::YellowTint
             | Target::PanelScale
             | Target::RainFix
             | Target::PerfAlerts
@@ -769,6 +773,16 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "yellow_tint",
+        page: Page::Picture,
+        label: "Yellow tint",
+        about: "Game build 1.0.2.1 only. Off: the game no longer warms the whole picture, so sunlight looks whiter.",
+        target: Target::YellowTint,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_YELLOW_TINT"),
     },
     Setting {
         key: "vignette",
