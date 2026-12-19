@@ -15,6 +15,10 @@ On first start, choose your game folder and install the recommended files under 
 - **Keep your shader cache.** The first start may prepare the shaders that changed.
 - **One thing main VODKA's own build has and this one does not:** it is compiled with a recording of real play (PGO), which lowers CPU load a little. That recording is not public, so if your processor is the limit, main VODKA may run slightly faster.
 
+## Fixed for RTX 50 cards on NVIDIA drivers 616 to 620
+
+- **The shadow shader now matches main VODKA's.** v0.7.7-slim.7, and probably earlier vodka-slim versions, were built with a newer shader compiler than main uses. VODKA didn't recognise the result and kept its slower workaround for shadows there. Driver 621 and later are not affected. This release ships main's own compiled shaders. How much FPS that gives has not been measured.
+
 ## What vodka-slim adds
 
 - **Steadier texture detail in long sessions:** when the game refills freed VRAM within about a minute, the next try to sharpen textures waits longer, so detail swings up and down less. In a simulated half hour with refills after 20 seconds, detail changed about 50 times instead of 284 in main VODKA. The finding comes from a session of almost 4 hours on slim.2; this version still has to be played.

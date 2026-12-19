@@ -1,6 +1,6 @@
 # vodka-slim
 
-> **Current version: [v0.8.1-slim.2](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.8.1-slim.2).** It is main VODKA v0.8.1 with a few small changes. It passed the automated tests, but has not been played yet.
+> **Current version: [v0.8.1-slim.3](https://github.com/pitxyqq/vodka-slim/releases/tag/v0.8.1-slim.3).** It is main VODKA v0.8.1 with a few small changes. It passed the automated tests, but has not been played yet.
 
 **[VODKA](https://github.com/skuza-oss/vodka) for 8 GB graphics cards: main VODKA with a few small additions.**
 
@@ -66,9 +66,10 @@ Everything else is upstream's [v0.8.1](https://github.com/skuza-oss/vodka/releas
 6. **Whiter sunlight, if you want it.** **F10 → Graphics → Effects → Whiter sunlight** takes the yellow out of the game's light, in the game itself instead of with a filter on top. It is off (0%) by default.
 
 <details>
-<summary>Changed in v0.8.1-slim.2</summary>
+<summary>Changed in v0.8.1-slim.3</summary>
 
 - Moved from main VODKA v0.7.7 to v0.8.1, with its CPU and VRAM work, native frame generation on RTX 50 cards, and the new launcher, F9 and F10.
+- The replacement shaders are main's own compiled files, checked against their fingerprint. Built with another compiler, as in v0.7.7-slim.7, VODKA kept a slower shadow workaround on RTX 50 cards with NVIDIA drivers 616 to 620.
 - Dropped, because v0.8.1 has its own version: the 4 KB packing of buffer copies and the early descriptor and texture fixes.
 
 </details>
