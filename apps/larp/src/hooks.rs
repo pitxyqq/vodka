@@ -3467,36 +3467,55 @@ pub fn population(blake3_hex: &str, base: usize) {
 }
 
 static ORIG_TIMECYCLE_UPDATE: AtomicUsize = AtomicUsize::new(0);
-static COLOUR_TINT: std::sync::OnceLock<(usize, larp_game::hooks::ColourTint)> = std::sync::OnceLock::new();
+static ORIG_TIMECYCLE_GRADE: AtomicUsize = AtomicUsize::new(0);
+static SUNLIGHT: std::sync::OnceLock<(usize, larp_game::hooks::Sunlight)> = std::sync::OnceLock::new();
 
 extern "system" fn timecycle_update() {
     // SAFETY: the function as it was.
     let original: extern "system" fn() = unsafe { std::mem::transmute(ORIG_TIMECYCLE_UPDATE.load(Ordering::Acquire)) };
     original();
-    if let Some((base, at)) = COLOUR_TINT.get() {
+    if let Some((base, at)) = SUNLIGHT.get() {
         // SAFETY: the table is for this exact image at `base`, and its update has just run.
-        unsafe { larp_hle::tint::apply(*base, at) };
+        unsafe { larp_hle::sunlight::after_update(*base, at) };
     }
 }
 
-/// Detours the title's timecycle update in the image at `base`, so that the
-/// `yellow_tint` option can hold its colour temperature at 0 (`larp_hle::tint`).
-pub fn yellow_tint(blake3_hex: &str, base: usize) {
-    let Some(at) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.colour_tint) else {
-        tracing::warn!("hook: none for this build (yellow tint): the option does nothing");
+extern "system" fn timecycle_grade() {
+    if let Some((base, at)) = SUNLIGHT.get() {
+        // SAFETY: as above; this is part of the update, which has filled the variables.
+        unsafe { larp_hle::sunlight::before_grade(*base, at) };
+    }
+    // SAFETY: the function as it was.
+    let original: extern "system" fn() = unsafe { std::mem::transmute(ORIG_TIMECYCLE_GRADE.load(Ordering::Acquire)) };
+    original();
+}
+
+/// Detours the title's timecycle update, and the part of it that copies the
+/// colour temperature, in the image at `base` for the `whiter_sunlight`
+/// option (`larp_hle::sunlight`).
+pub fn sunlight(blake3_hex: &str, base: usize) {
+    let Some(at) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.sunlight) else {
+        tracing::warn!("hook: none for this build (sunlight): the option does nothing");
         return;
     };
-    let _ = COLOUR_TINT.set((base, at));
-    let f = at.update;
-    // SAFETY: the table is for this exact image (its hash), mapped at `base`,
-    // and no title code runs yet.
-    match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, timecycle_update as *const () as usize, &ORIG_TIMECYCLE_UPDATE) } {
-        Ok(()) => {
-            tracing::debug!("hook: timecycle update at title+{:#x} (yellow tint)", f.rva);
-            larp_hle::tint::mark_hooked(true);
+    let _ = SUNLIGHT.set((base, at));
+    let specs = [
+        ("timecycle update", at.update, timecycle_update as *const () as usize, &ORIG_TIMECYCLE_UPDATE),
+        ("timecycle grade", at.grade, timecycle_grade as *const () as usize, &ORIG_TIMECYCLE_GRADE),
+    ];
+    let mut all = true;
+    for (name, f, hook, original) in specs {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, original) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (sunlight)", f.rva),
+            Err(e) => {
+                all = false;
+                tracing::warn!("hook: {name} at title+{:#x} not placed: {e} (sunlight)", f.rva);
+            }
         }
-        Err(e) => tracing::warn!("hook: timecycle update at title+{:#x} not placed: {e} (yellow tint)", f.rva),
     }
+    larp_hle::sunlight::mark_hooked(all);
 }
 
 #[cfg(test)]

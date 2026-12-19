@@ -17,7 +17,7 @@ pub mod modules;
 pub mod mouselook;
 pub mod native_actions;
 pub mod population;
-pub mod tint;
+pub mod sunlight;
 mod registry;
 pub mod rainrange;
 pub mod runtime;

@@ -89,8 +89,8 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
-    /// The game's own yellow tint over the picture (`larp_hle::tint`).
-    YellowTint,
+    /// How much whiter the game's sunlight is made (`larp_hle::sunlight`).
+    WhiterSunlight,
     /// F9 performance overlay size relative to the monitor's text scale.
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
@@ -139,7 +139,7 @@ impl Target {
             Target::Hdr => Some("off"),
             Target::HdrPaperWhite => Some("150"),
             Target::RainFix => Some("launcher"),
-            Target::YellowTint => Some("on"),
+            Target::WhiterSunlight => Some("0%"),
             Target::PerfAlerts => Some("auto"),
             Target::StickCurve(_) => Some("linear"),
             Target::DrawScale
@@ -176,7 +176,7 @@ impl Target {
             | Target::HdrPaperWhite
             | Target::CrowdDensity
             | Target::TrafficDensity
-            | Target::YellowTint
+            | Target::WhiterSunlight
             | Target::PanelScale
             | Target::RainFix
             | Target::PerfAlerts
@@ -441,6 +441,14 @@ const HDR_LEVELS: &[Choice] = numbers![
 ];
 /// Nits for the interface's white on an HDR10 output (BT.2408 puts it at 203).
 const HDR_PAPER_WHITES: &[Choice] = numbers![80, 100, 120, 150, 180, 203, 250, 300, 400, 500];
+
+const WHITER_SUNLIGHT: &[Choice] = &[
+    c("0%", 0.0),
+    c("25%", 25.0),
+    c("50%", 50.0),
+    c("75%", 75.0),
+    c("100%", 100.0),
+];
 
 const fn field(at: usize, kind: Kind) -> Target {
     Target::Field { at, kind }
@@ -775,14 +783,14 @@ pub const SETTINGS: &[Setting] = &[
         env: None,
     },
     Setting {
-        key: "yellow_tint",
+        key: "whiter_sunlight",
         page: Page::Picture,
-        label: "Yellow tint",
-        about: "Game build 1.0.2.1 only. Off: the game no longer warms the whole picture, so sunlight looks whiter.",
-        target: Target::YellowTint,
-        choices: SWITCH,
+        label: "Whiter sunlight",
+        about: "Game build 1.0.2.1 only. Turns the game's yellow sun and warm picture towards white. 0% leaves them as they are.",
+        target: Target::WhiterSunlight,
+        choices: WHITER_SUNLIGHT,
         when: When::Now,
-        env: Some("LARP_YELLOW_TINT"),
+        env: Some("LARP_WHITER_SUNLIGHT"),
     },
     Setting {
         key: "vignette",

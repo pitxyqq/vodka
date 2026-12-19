@@ -183,7 +183,7 @@ fn picture_page(key: &str) -> usize {
         | "gamma" | "first_person" | "first_person_fov" | "depth_of_field" | "vignette"
         | "aim_vignette" | "dark_edges" | "heat_haze" | "motion_blur" | "motion_blur_limit"
         | "motion_blur_scale" | "scaling_mode" | "taa" | "sync_interval" | "rain_fix"
-        | "panel_scale" | "perf_alerts" | "yellow_tint" => HDR_FX_PAGE,
+        | "panel_scale" | "perf_alerts" | "whiter_sunlight" => HDR_FX_PAGE,
         "left_stick_sensitivity" | "left_stick_curve" | "right_stick_sensitivity" | "right_stick_curve" => CONTROLS_PAGE,
         _ => PICTURE_PAGE,
     }
@@ -1883,25 +1883,22 @@ mod tests {
     }
 
     #[test]
-    fn yellow_tint_switches_live_and_is_saved() {
-        let _alone = crate::tint::SWITCH_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+    fn whiter_sunlight_changes_live_and_is_saved() {
+        let _alone = crate::sunlight::STRENGTH_IN_USE.lock().unwrap_or_else(|e| e.into_inner());
         let mut s = open_menu();
-        s.path = std::env::temp_dir().join(format!("larp-yellow-tint-menu-{}.ini", std::process::id()));
-        let contents = "[picture]\nyellow_tint = default\n; keep\n";
+        s.path = std::env::temp_dir().join(format!("larp-whiter-sunlight-menu-{}.ini", std::process::id()));
+        let contents = "[picture]\nwhiter_sunlight = default\n; keep\n";
         std::fs::write(&s.path, contents).unwrap();
         s.file = file::File::parse(contents);
         s.opts = crate::settings::options(&s.path, &s.file);
-        let i = s.opts.iter().position(|o| o.def.target == Target::YellowTint).unwrap();
+        let i = s.opts.iter().position(|o| o.def.target == Target::WhiterSunlight).unwrap();
         s.opts[i].env = None;
         s.opts[i].running = None;
         assert!(on_page(&s, HDR_FX_PAGE).contains(&i));
         assert_eq!(s.opts[i].when(false), When::Now);
-        let off = s.opts[i].def.choices.iter().position(|c| c.value == 0.0);
-        let on = s.opts[i].def.choices.iter().position(|c| c.value == 1.0);
-        assert!(off.is_some() && on.is_some());
-        for (pick, removed) in [(off, true), (on, false), (off, true), (None, false)] {
+        for (pick, strength) in [(Some(4), 1.0), (Some(0), 0.0), (Some(2), 0.5), (None, 0.0)] {
             change(&mut s, i, pick);
-            assert_eq!(crate::tint::removed(), removed);
+            assert_eq!(crate::sunlight::strength(), strength);
             let saved = std::fs::read_to_string(&s.path).unwrap();
             assert!(saved.contains("; keep"));
             assert_eq!(crate::settings::options(&s.path, &file::File::parse(&saved))[i].running, pick);

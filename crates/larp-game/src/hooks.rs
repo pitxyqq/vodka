@@ -1296,7 +1296,7 @@ pub struct Hooks {
     /// The aim and speed vignette's two blocks (`apps/larp` `hooks.rs` `aim_vignette`).
     pub aim_vignette: Option<AimVignette>,
     pub population: Option<Population>,
-    pub colour_tint: Option<ColourTint>,
+    pub sunlight: Option<Sunlight>,
 }
 
 const HOOKS: &[Hooks] = &[Hooks {
@@ -2207,17 +2207,27 @@ const HOOKS: &[Hooks] = &[Hooks {
             rip_relative: &[4],
         },
     }),
-    colour_tint: Some(ColourTint {
+    sunlight: Some(Sunlight {
         // push r15; push r14; push r12.
         update: Function {
             rva: 0x52A_9590,
             entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54],
             rip_relative: &[],
         },
+        // sub rsp, 78h; vmovaps [rsp+60h], xmm9.
+        grade: Function {
+            rva: 0x49_6BF0,
+            entry: &[0x48, 0x83, 0xEC, 0x78, 0xC5, 0x78, 0x29, 0x4C, 0x24, 0x60],
+            rip_relative: &[],
+        },
         frame: 0xAB4_8D40,
         names: 0x764_B2C8,
         name_count: 0x764_B2D0,
-        variables: [0x9130_F059, 0x9C27_E2F7],
+        variables: [
+            0xEB32_E536, 0x53D5_B682, 0x0E17_2B06, // light_dir_col_r, _g, _b
+            0x77B1_B6BC, 0xD64A_73F0, 0x559A_F293,
+            0x9130_F059, 0x9C27_E2F7, // color_temperature_target, _tint
+        ],
     }),
 }];
 
@@ -2345,19 +2355,22 @@ impl AimVignette {
     }
 }
 
-/// The game's colour temperature, two of its timecycle variables (`larp_hle::tint`).
+/// The sun's colour and the picture's colour temperature, timecycle variables of the game (`larp_hle::sunlight`).
 #[derive(Debug, Clone, Copy)]
-pub struct ColourTint {
+pub struct Sunlight {
     /// The frame's timecycle update, with the modifiers: no arguments, nothing returned.
     pub update: Function,
+    /// What copies the colour temperature for the picture, inside `update`: no arguments, nothing returned.
+    pub grade: Function,
     /// The frame's array of variables, a float each.
     pub frame: usize,
     /// A pointer to the table of variable names: pairs of a name's joaat hash and its place in `frame`.
     pub names: usize,
     /// The table's 16-bit count.
     pub name_count: usize,
-    /// The hashes of `color_temperature_target` and `color_temperature_tint`.
-    pub variables: [u32; 2],
+    /// Name hashes: the sun's red, green and blue, those of the second directional light
+    /// (the game uses it in place of the first in some scenes), and the colour temperature and its tint.
+    pub variables: [u32; 8],
 }
 
 /// Population density getter functions in the title executable (`larp_hle::population`),
